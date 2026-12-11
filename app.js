@@ -1,7 +1,7 @@
 /* 競馬予想365｜中央競馬 (JRA) — public PWA shell. Contains NO race data, NO credentials.
    Data is read at runtime from the PRIVATE repo jra-daily-private-feed with a per-device read-only token. */
 "use strict";
-const APP_VERSION = "1.0.0";
+const APP_VERSION = "1.1.0";
 const P = "jra365_";                      // storage prefix: independent from the NAR app (nar_mobile_*)
 const K = { repo: P + "repo", token: P + "token", last: P + "last_valid", hidden: P + "hidden_strategies", prefs: P + "prefs" };
 const DEFAULT_REPO = "shigetakamatsumoto-ops/jra-daily-private-feed";
@@ -106,7 +106,7 @@ async function loadStrategies() {
 
 /* ---------------- status helpers ---------------- */
 const RACE_STATE = {
-  BUY_FINAL: ["🟢", "最終判定済み・仮想購入", "g"], BUY_PROVISIONAL: ["🟡", "暫定購入候補", "y"],
+  BUY_FINAL: ["🟢", "T-5最終確定・仮想購入", "g"], BUY_PROVISIONAL: ["🟡", "暫定購入候補（T-5前）", "y"],
   PENDING: ["🔵", "判定待ち", "b"], SKIP: ["⚪", "見送り", "w"], SKIP_SYSTEM: ["⚪", "見送り（システム側未接続）", "w"],
   STARTED: ["🟣", "発走済み", "p"], SETTLED: ["🟣", "精算済み", "p"], ERROR: ["🔴", "データ異常", "r"], CANCELLED: ["🔴", "開催中止", "r"],
 };
@@ -119,9 +119,9 @@ function ticketState(t, r) {
   if (t.result === "MISS") return ["❌", "不的中", "w"];
   if (t.result === "REFUND") return ["↩", "返還", "y"];
   if (t.scratched) return ["↩", "取消馬を含む（返還予定）", "y"];
-  if (r.started) return ["🟣", "発走済み・結果待ち", "p"];
-  if (r.state === "BUY_PROVISIONAL") return ["🟡", "暫定購入候補", "y"];
-  return ["🟢", "最終判定済み・仮想購入", "g"];
+  if (r.started) return ["🟣", r.forecast_stage === "T5_FINAL" ? "発走済み（T-5確定）・結果待ち" : "発走済み（暫定のまま）・結果待ち", "p"];
+  if (r.forecast_stage === "T5_FINAL") return ["🟢", "T-5最終確定・仮想購入", "g"];
+  return ["🟡", "暫定購入候補（T-5前）", "y"];
 }
 const visibleTickets = (r) => (r.tickets || []).filter((t) => !S.hidden.has(t.strategy_key));
 
@@ -170,7 +170,7 @@ function pnlCards(s) {
     ${card("返還金額", s.settled ? yen(s.refund) : "—")}${card("純収支（精算済）", net == null ? "精算待ち" : yen(net), cls)}
     ${card("回収率", s.roi == null ? "—" : pct(s.roi))}${card("的中率", s.hit_rate == null ? "—" : pct(s.hit_rate))}
     ${card("購入点数", `${s.tickets}点`)}${card("的中点数", s.settled ? `${s.hits}点` : "—")}
-  </div><div class="small">精算済み ${s.settled}/${s.tickets}点。回収率＝払戻÷（精算済み購入額−返還額）。全払戻込み（高配当除外なし）。</div>`;
+  </div><div class="small">精算済み ${s.settled}/${s.tickets}点。回収率＝払戻÷（精算済み購入額−返還額）。全払戻込み（高配当除外なし）${s.settled ? `。最高払戻 ${yen(s.max_payout)}・1万円以上払戻の寄与率 ${pct(s.high_payout_share)}` : ""}。</div>`;
 }
 
 function viewToday() {
@@ -184,11 +184,12 @@ function viewToday() {
   <div class="small">開催：${(d.venues || []).map(esc).join("・") || "—"}　自動運用：<span class="badge ${health[1]}">${health[0]}</span> ${(ops.issues || []).map((i) => `<span class="badge ${i.level === "error" ? "r" : i.level === "warn" ? "y" : "b"}">${esc(i.text)}</span>`).join("")}</div>
   <div class="cards">
     ${card("全レース数", s.total_races ?? "—")}${card("予想生成済み", s.predicted_races ?? "—")}
-    ${card("買い目あり", s.buy_races ?? "—")}${card("見送り", s.skip_races ?? "—")}
+    ${card("買い目あり", `${s.buy_races ?? "—"}<div class="small">🟢確定${s.final_buy_races ?? 0}／🟡暫定${s.provisional_buy_races ?? 0}</div>`)}${card("見送り", s.skip_races ?? "—")}
     ${card("判定待ち", s.pending_races ?? "—")}${card("発走済み", s.started_races ?? "—")}
     ${card("精算済み", s.settled_races ?? "—")}${card("最終データ更新", hms(d.published_at_jst))}
     ${card("最終オッズ取得", hms(s.last_odds_acquired_at_jst))}${card("次回配信更新", next)}
-    ${card("次回オッズ取得予定", odNext)}${card("予想封印", hms(src.predictions && src.predictions.sealed_at))}
+    ${card("次回オッズ取得予定", odNext)}${card("予想封印（暫定）", `${hms(src.bundle && src.bundle.sealed_at_jst)}<div class="small">${esc(src.bundle ? src.bundle.point : "")}</div>`)}
+    ${card("T-5確定済み", `${src.t5 ? src.t5.sealed_races : 0}R<div class="small">未封印発走 ${src.t5 ? src.t5.missed_races : 0}R</div>`)}${card("精算", src.settlement && src.settlement.available ? (src.settlement.report_type === "CONFIRMED" ? "確報" : "速報") + " " + hm(src.settlement.settled_at_jst) : "16:58速報・17:30確報予定")}
   </div>
   <div class="section-title">本日の仮想収支</div>
   <div class="chips"><button class="chip ${S.pnlMode === "dedup" ? "active" : ""}" data-pnl="dedup">重複排除後</button><button class="chip ${S.pnlMode === "raw" ? "active" : ""}" data-pnl="raw">戦略別原本合計</button></div>
@@ -241,7 +242,8 @@ function raceList() {
       <div class="time">${hm(r.post_time_jst)}<small>${r.started ? "発走済" : remain(r.post_time_jst)}</small></div>
       <div><div class="title">${esc(r.venue)}${r.race_no}R ${esc(r.race_name || "")}</div>
         <div class="meta">${esc(kinds)} ${flags}</div>
-        <div class="meta">${tv.length ? `買い目 ${tv.length}点（${new Set(tv.map((t) => t.bet_ja + t.combo)).size}組）` : esc(r.state_reason || "")}</div></div>
+        <div class="meta">${tv.length ? `買い目 ${tv.length}点（${new Set(tv.map((t) => t.bet_ja + t.combo)).size}組）` : esc(r.state_reason || "")}</div>
+        <div class="meta">${r.forecast_stage === "T5_FINAL" ? '<span class="badge g">T-5確定</span>' : r.forecast_stage === "T5_MISSED" ? '<span class="badge r">T-5未封印</span>' : '<span class="badge y">暫定</span>'}${r.volatility ? `<span class="badge">${esc(r.volatility)}</span>` : ""}${r.odds ? `<span class="small">オッズ${esc(r.odds.slot)} ${hm(r.odds.acquired_at_jst)}</span>` : ""}</div></div>
       <div class="state">${hit ? "🏆" : ic}<br><span class="badge ${c}">${lb}</span></div></div>`;
   }).join("");
 }
@@ -256,22 +258,27 @@ function openRace(id, silent) {
   const rows = hs.map((h) => `<tr class="${h.abnormal ? "scr" : ""}">
       <td>${h.waku ?? ""}</td><td>${h.num}</td><td class="mark">${h.mark || ""}</td><td class="l">${esc(h.name)}${h.abnormal ? ` <span class="badge y">${esc(h.abnormal)}</span>` : ""}</td>
       <td class="l">${esc(h.jockey || "")}</td><td>${h.popularity ?? "—"}</td><td>${h.win_odds ?? "—"}</td>
-      <td>${h.ai_rank ?? "—"}</td><td>${h.market_rank ?? "—"}</td><td>${pct(h.ai_win_prob)}</td><td>${h.win_ev == null ? NA : (h.win_ev * 100).toFixed(0) + "%"}</td></tr>`).join("");
+      <td>${h.fused_rank ?? "—"}</td><td>${h.ai_rank ?? "—"}</td><td>${h.market_rank ?? "—"}</td><td>${pct(h.fused_win_prob)}</td><td>${pct(h.ai_win_prob)}</td><td>${h.win_ev == null ? NA : (h.win_ev * 100).toFixed(0) + "%"}</td></tr>`).join("");
   const det = hs.map((h) => `<details><summary>${h.num} ${esc(h.name)} ${h.mark || ""}</summary>
       <table><tbody>
       <tr><td class="l">枠番／馬番</td><td>${h.waku ?? "—"}／${h.num}</td></tr>
       <tr><td class="l">騎手</td><td>${esc(h.jockey || "—")}</td></tr>
       <tr><td class="l">人気／単勝オッズ</td><td>${h.popularity ?? "—"}／${h.win_odds ?? "—"}</td></tr>
       <tr><td class="l">複勝オッズ 下限／上限</td><td>${h.place_odds_low ?? "—"}／${h.place_odds_high ?? "—"}</td></tr>
-      <tr><td class="l">AI予測順位／市場予測順位</td><td>${h.ai_rank ?? "—"}／${h.market_rank ?? "—"}</td></tr>
-      <tr><td class="l">AI単独勝率</td><td>${pct(h.ai_win_prob)}</td></tr>
-      <tr><td class="l">融合後勝率（M12）</td><td>${h.fused_win_prob == null ? '<span class="small">未接続</span>' : pct(h.fused_win_prob)}</td></tr>
+      <tr><td class="l">融合／AI／市場 予測順位</td><td>${h.fused_rank ?? "—"}／${h.ai_rank ?? "—"}／${h.market_rank ?? "—"}</td></tr>
+      <tr><td class="l">市場校正勝率（方式A）</td><td>${pct(h.p_market)}</td></tr>
+      <tr><td class="l">AI単独勝率（F6）</td><td>${pct(h.ai_win_prob)}</td></tr>
+      <tr><td class="l">AI単独勝率（F7a）</td><td>${pct(h.ai_f7a_prob)}</td></tr>
+      <tr><td class="l">融合後勝率（M12）${r.forecast_stage === "T5_FINAL" ? "・T-5" : "・暫定"}</td><td>${pct(h.fused_win_prob)}</td></tr>
+      ${r.forecast_stage === "T5_FINAL" ? `<tr><td class="l">融合後勝率（0834暫定時点）</td><td>${pct(h.fused_win_prob_0834)}</td></tr>` : ""}
+      <tr><td class="l">予想基準オッズ（${esc(r.basis_odds ? r.basis_odds.slot : "")}）</td><td>${h.basis_odds ?? "—"}（${h.basis_pop ?? "—"}人気）</td></tr>
       <tr><td class="l">2着以内確率</td><td>${pct(h.top2_prob)}</td></tr>
       <tr><td class="l">3着以内確率${h.top3_model ? `<br><span class="small">${esc(h.top3_model)}</span>` : ""}</td><td>${pct(h.top3_prob)}</td></tr>
       <tr><td class="l">実複勝的中確率</td><td>${pct(h.place_hit_prob)}</td></tr>
-      <tr><td class="l">単勝期待回収率（AI勝率×単勝）</td><td>${h.win_ev == null ? NA : pct(h.win_ev, 0)}</td></tr>
-      <tr><td class="l">複勝期待回収率</td><td>${pct(h.place_ev)}</td></tr>
-      <tr><td class="l">予測信頼度</td><td>${NA}</td></tr>
+      <tr><td class="l">単勝期待回収率（M12×基準オッズ）</td><td>${h.win_ev == null ? NA : pct(h.win_ev, 0)}</td></tr>
+      <tr><td class="l">単勝期待回収率（AI単独）</td><td>${h.win_ev_ai == null ? NA : pct(h.win_ev_ai, 0)}</td></tr>
+      <tr><td class="l">複勝期待回収率（下限）</td><td>${pct(h.place_ev, 0)}</td></tr>
+      <tr><td class="l">予測信頼度（レース）</td><td>${esc(r.confidence || "未算出")}</td></tr>
       <tr><td class="l">使用モデル</td><td>${esc(h.model || "—")}</td></tr>
       ${Object.entries(h.all_models || {}).map(([k, v]) => `<tr><td class="l small">${esc(k)}</td><td>${pct(v)}</td></tr>`).join("")}
       </tbody></table></details>`).join("");
@@ -288,17 +295,20 @@ function openRace(id, silent) {
       ${card("発走時刻", `${hm(r.post_time_jst)} <span class="small">${r.started ? "発走済" : remain(r.post_time_jst)}</span>`)}
       ${card("コース", `${esc(r.surface)} ${r.distance_m ?? "—"}m`)}${card("条件", `${esc(r.grade || "")} <span class="small">条件コード${esc(r.joken_code)}</span>`)}
       ${card("出走頭数", `${r.starters}頭`)}${card("馬場／天候", `${esc(r.going || "—")}／${esc(r.weather || "—")}`)}
-      ${card("波乱度", r.volatility ?? '<span class="small">未算出</span>')}${card("予測信頼度", r.confidence ?? '<span class="small">未算出</span>')}
+      ${card("波乱度", r.volatility ? `${esc(r.volatility)}<div class="small">${esc(r.regime || "")}</div>` : '<span class="small">未算出</span>')}${card("予測信頼度", r.confidence ?? '<span class="small">未算出</span>')}
+      ${card("予想段階", `${r.forecast_stage === "T5_FINAL" ? "🟢" : r.forecast_stage === "T5_MISSED" ? "🔴" : "🟡"} <span style="font-size:13px">${esc(r.forecast_stage_label || "")}</span>`)}
+      ${card("日中取得", ["T60", "T30", "T10", "T5"].map((k) => `${k}:${r.intraday_slots && r.intraday_slots[k] ? (r.intraday_slots[k] === "CAPTURED" ? "✔" : "✖") : "—"}`).join(" "))}
       ${card("オッズ取得時刻", o ? `${hms(o.acquired_at_jst)}<div class="small">${esc(o.slot)}・発表${hm(o.announced_at_jst)}・${o.age_min}分前${o.stale ? " ⚠古い" : ""}</div>` : '<span class="small">未取得</span>')}
     </div>
     ${r.model_reason ? `<div class="banner warn">${esc(r.model_reason)}</div>` : ""}
+    ${r.method_d ? `<div class="small">方式D 生成AI（発走前封印）：${esc(r.method_d.pick)} ${esc(r.method_d.horse)}（${esc(r.method_d.decision)}）${esc(r.method_d.rationale || "")}</div>` : ""}
     ${(r.post_time_changes || []).length ? `<div class="banner warn">発走時刻変更：${r.post_time_changes.map((x) => `${hm(x.from)}→${hm(x.to)}`).join(", ")}</div>` : ""}
     <div class="section-title">買い目</div>${tks}
     <div class="small">判定：評価戦略 ${dec.strategies_evaluated ?? 0}件 / 選択 ${dec.selected ?? 0}件<br>戦略上の見送り：${reasons(dec.strategy_skip_reasons)}<br>システム側（未接続・データ不足）：${reasons(dec.system_reasons)}</div>
     ${res}
-    <div class="section-title">全頭予想（使用モデル：${esc(r.primary_model || "—")}）</div>
-    <div class="tablewrap"><table><thead><tr><th>枠</th><th>馬</th><th>印</th><th class="l">馬名</th><th class="l">騎手</th><th>人気</th><th>単勝</th><th>AI</th><th>市場</th><th>AI勝率</th><th>単期待</th></tr></thead><tbody>${rows}</tbody></table></div>
-    <div class="small">印：◎○▲△＝AI予測順位1〜4位、☆＝6番人気以下でAI順位最上位、注＝単勝期待回収率100%以上で最大（印なし馬から）。オッズは${o ? hms(o.acquired_at_jst) : "未取得"}時点。</div>
+    <div class="section-title">全頭予想（${esc(r.primary_model || "—")}・${esc(r.forecast_stage_label || "")}）</div>
+    <div class="tablewrap"><table><thead><tr><th>枠</th><th>馬</th><th>印</th><th class="l">馬名</th><th class="l">騎手</th><th>人気</th><th>単勝</th><th>融合順</th><th>AI順</th><th>市場順</th><th>融合勝率</th><th>AI勝率</th><th>単期待</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="small">印◎○▲△☆は予想エンジン（${esc(S.data.sources?.bundle?.point || "")}）の出力、注＝印なし馬で単勝期待回収率100%以上の最大（アプリ表示規則）。人気・単勝は最新オッズ（${o ? `${esc(o.slot)} ${hms(o.acquired_at_jst)}` : "未取得"}）、確率・期待値は予想基準オッズ時点。</div>
     <div class="section-title">馬別詳細（タップで展開）</div>${det}`;
   $("modal").classList.remove("hidden");
   if (!silent) $("modal").scrollTop = 0;
@@ -309,9 +319,11 @@ function ticketHtml(t, r) {
   const same = t.n_strategies_same_ticket > 1 ? `<span class="badge g">${t.n_strategies_same_ticket}戦略一致</span>` : "";
   return `<div class="ticket"><div class="h"><span>${ic} ${esc(r.venue)}${r.race_no}R ${esc(t.bet_ja)} ${esc(t.combo)} ${esc((t.horse_names || []).join("・"))}</span><span class="badge ${c}">${lb}</span></div>
     <div class="d">発走 ${hm(r.post_time_jst)}　仮想 ${yen(t.stake)}（1点）${same}<br>
-    予測的中確率 ${pct(t.p)}　判定時オッズ ${t.decision_odds ?? "不使用（前日AIのみ）"}　現在オッズ ${t.current_odds ?? "—"}${r.odds ? `（${hms(r.odds.acquired_at_jst)}）` : ""}<br>
-    期待値（予測確率×現在オッズ） ${t.current_ev == null ? NA : t.current_ev.toFixed(2)}　期待回収率 ${t.current_ev == null ? NA : pct(t.current_ev, 0)}<br>
-    戦略 <b>${esc(t.strategy_key)}</b> ${esc(t.strategy_name || "")}<br>使用モデル ${esc(t.model || "—")}　判定 ${esc(t.decision_point || "")}（${hms(S.data.sources?.decision?.sealed_at_jst)}封印）<br>
+    ${esc(t.p_label || "予測的中確率")} ${pct(t.p)}（戦略モデル確率 ${pct(t.p_strategy)}）<br>
+    判定時オッズ ${t.decision_odds ?? "—"}（${esc(t.decision_odds_slot || "")}）　期待値 ${t.decision_ev == null ? NA : t.decision_ev.toFixed(3)}　期待回収率 ${t.decision_ev == null ? NA : pct(t.decision_ev, 0)}<br>
+    ${t.t5_odds != null ? `T-5：オッズ ${t.t5_odds}　M12 ${pct(t.t5_p)}　期待値 ${t.t5_ev == null ? "—" : t.t5_ev.toFixed(3)}<br>` : ""}
+    最新オッズ ${t.current_odds ?? "—"}${r.odds ? `（${esc(r.odds.slot)} ${hms(r.odds.acquired_at_jst)}）` : ""}<br>
+    戦略 <b>${esc(t.strategy_key)}</b> ${esc(t.strategy_name || "")}<br>使用モデル ${esc(t.model || "—")}　判定 ${esc(t.decision_point || "")}（${hms(S.data.sources?.bundle?.sealed_at_jst || S.data.sources?.decision?.sealed_at_jst)}封印）${t.upstream_status ? `・エンジン状態「${esc(t.upstream_status)}」` : ""}<br>
     ${t.n_strategies_same_ticket > 1 ? `一致戦略：${t.same_ticket_strategies.map(esc).join(", ")}<br>` : ""}
     ${t.result ? `結果 ${lb}　払戻 ${yen(t.payout)}　返還 ${yen(t.refund)}（${esc(t.report_type || "")}）` : ""}</div></div>`;
 }
@@ -394,20 +406,23 @@ function viewStrategies() {
 function viewMethods() {
   const d = S.data; const m = d.sources?.methods || {};
   const rs = (d.races || []).filter((r) => r.model_status === "OK");
-  let agreeN = 0, aiHit = 0, mkHit = 0, settled = 0;
+  const M = { A: { hit: 0 }, B: { hit: 0 }, C: { hit: 0 }, D: { hit: 0 } }; let settled = 0, agreeBC = 0;
   const rows = rs.map((r) => {
     const hs = (r.horses || []).filter((h) => !h.abnormal);
-    const ai = hs.find((h) => h.ai_rank === 1); const mk = hs.find((h) => h.market_rank === 1);
-    if (ai && mk && ai.num === mk.num) agreeN++;
+    const A = hs.find((h) => h.market_rank === 1), B = hs.find((h) => h.ai_rank === 1), C = hs.find((h) => h.fused_rank === 1);
+    const D = r.method_d ? { num: +r.method_d.pick, name: r.method_d.horse } : null;
+    if (B && C && B.num === C.num) agreeBC++;
     const w = r.result?.payouts?.WIN?.[0]?.combination;
-    if (w) { settled++; if (ai && +w === ai.num) aiHit++; if (mk && +w === mk.num) mkHit++; }
-    return `<tr data-race="${r.race_id}"><td class="l">${hm(r.post_time_jst)} ${esc(r.venue)}${r.race_no}R</td><td class="l">${mk ? `${mk.num} ${esc(mk.name)}` : "オッズ未取得"}</td><td class="l">${ai ? `${ai.num} ${esc(ai.name)}` : "—"}</td><td>未接続</td><td>未接続</td><td>${w ?? "—"}</td></tr>`;
+    if (w) { settled++; [["A", A], ["B", B], ["C", C], ["D", D]].forEach(([k, x]) => { if (x && +w === x.num) M[k].hit++; }); }
+    const c = (x) => (x ? `${x.num} ${esc(x.name)}` : "—");
+    return `<tr data-race="${r.race_id}"><td class="l">${hm(r.post_time_jst)} ${esc(r.venue)}${r.race_no}R</td><td class="l">${c(A)}</td><td class="l">${c(B)}</td><td class="l">${c(C)}</td><td class="l">${c(D)}</td><td>${w ?? "—"}</td></tr>`;
   }).join("");
-  return `<div class="section-title">AI予想方式の比較（本命＝1位予測）</div>
-    <div class="cards">${card("A 市場オッズ単独", esc(m.A_market || "—"))}${card("B 365 AI単独", esc(m.B_ai_only || "—"))}${card("C M12等 市場融合", esc(m.C_m12_fusion || "—"))}${card("D 生成AI独自", esc(m.D_generative_ai || "—"))}</div>
-    <div class="small">未接続の方式は他方式の値で代用しません。B は ${esc(d.sources?.primary_model || "—")}（更新型SP5）。旧固定5モデルは比較対照として未接続。A は発走前に取得した最新単勝オッズの1番人気。</div>
-    <div class="cards">${card("対象レース", rs.length)}${card("A・B本命一致", `${agreeN}R`)}${card("単勝本命的中 A", settled ? `${mkHit}/${settled}` : "結果待ち")}${card("単勝本命的中 B", settled ? `${aiHit}/${settled}` : "結果待ち")}</div>
-    <div class="tablewrap"><table><thead><tr><th class="l">レース</th><th class="l">A 市場本命</th><th class="l">B AI本命</th><th>C</th><th>D</th><th>1着</th></tr></thead><tbody>${rows}</tbody></table></div>
+  const hr = (k) => (settled ? `${M[k].hit}/${settled}（${((M[k].hit / settled) * 100).toFixed(1)}%）` : "結果待ち");
+  return `<div class="section-title">AI予想方式の比較（本命＝各方式の1位）</div>
+    <div class="cards">${card("A 市場オッズ単独", esc(m.A_market || "—"))}${card("B 365 AI単独", esc(m.B_ai_only || "—"))}${card("C M12市場融合", esc(m.C_m12_fusion || "—"))}${card("D 生成AI独自", esc(m.D_generative_ai || "—"))}</div>
+    <div class="small">同一レース・同一時点（予想封印 ${hms(d.sources?.bundle?.sealed_at_jst)}）で比較。A＝1番人気、B＝F6単独、C＝M12融合（T-5封印後はT-5値）、D＝発走前封印された生成AI判断。未接続の方式は他方式で代用しません。買い目・収支の方式別比較は、本アプリでは購入戦略（PSR）の仮想精算のみ表示し、方式別の仮想購入は未実装です。</div>
+    <div class="cards">${card("対象レース", rs.length)}${card("B・C本命一致", `${agreeBC}R`)}${card("本命的中 A", hr("A"))}${card("本命的中 B", hr("B"))}${card("本命的中 C", hr("C"))}${card("本命的中 D", hr("D"))}</div>
+    <div class="tablewrap"><table><thead><tr><th class="l">レース</th><th class="l">A 市場</th><th class="l">B AI</th><th class="l">C M12</th><th class="l">D 生成AI</th><th>1着</th></tr></thead><tbody>${rows}</tbody></table></div>
     <div class="section-title">資金配分（研究用）</div><div class="small">均等100円購入のみ実装・表示しています（全買い目1点100円）。個別ケリー・1/4ケリー・同時ケリー・仮想資金別シミュレーションは本アプリでは未実装のため表示しません。</div>`;
 }
 
