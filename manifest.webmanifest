@@ -1,0 +1,17 @@
+{
+  "name": "競馬予想365｜中央競馬",
+  "short_name": "中央競馬365",
+  "description": "競馬予想365 中央競馬（JRA）専用・研究用仮想購入アプリ（実購入・自動投票なし）",
+  "id": "./?app=jra365",
+  "start_url": "./?source=pwa",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b1b3a",
+  "theme_color": "#0b1b3a",
+  "lang": "ja",
+  "icons": [
+    {"src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+    {"src": "./icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}
+  ]
+}

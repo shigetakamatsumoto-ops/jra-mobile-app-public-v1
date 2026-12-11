@@ -1,0 +1,9 @@
+# Never commit race data, predictions, odds, results or credentials to this PUBLIC repository
+data/
+*.json
+!manifest.webmanifest
+*.env
+*.token
+*.bin
+*.csv
+.DS_Store

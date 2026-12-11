@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#0b1b3a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="中央競馬365">
+<title>競馬予想365｜中央競馬</title>
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" href="./icons/icon-192.png">
+<link rel="apple-touch-icon" href="./icons/icon-192.png">
+<link rel="stylesheet" href="./styles.css?v=1.0.0">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <img src="./icons/icon-192.png" alt="" class="logo">
+    <div>
+      <h1>競馬予想365｜中央競馬</h1>
+      <div class="sub" id="subTitle">JRA専用・研究用仮想購入（実購入・自動投票なし）</div>
+    </div>
+  </div>
+  <div class="actions">
+    <button id="btnRefresh" class="btn" title="今すぐ更新">⟳ <span id="countdown">--</span></button>
+    <button id="btnAuth" class="btn" title="接続設定">🔑</button>
+  </div>
+</header>
+
+<div id="staleBanner" class="banner hidden"></div>
+
+<section id="authPanel" class="panel hidden">
+  <h2>個人専用・非公開データ接続（初回のみ）</h2>
+  <p class="small">中央競馬版専用の非公開リポジトリ <code>jra-daily-private-feed</code> を読み取ります。GitHubで<strong>対象リポジトリをこの1つに限定</strong>し、権限 <strong>Contents: Read-only</strong> だけを付けた Fine-grained token を発行して入力してください。トークンはこの端末のブラウザ内にのみ保存され、アプリ本体・公開リポジトリには保存されません。地方競馬版とは別のトークン・保存キーです。</p>
+  <label>非公開リポジトリ<input id="inputRepo" autocomplete="off" spellcheck="false"></label>
+  <label>読み取り専用トークン<input id="inputToken" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_..."></label>
+  <div class="row">
+    <button id="btnSaveAuth" class="btn primary">保存して接続</button>
+    <button id="btnClearAuth" class="btn">この端末から削除</button>
+    <button id="btnCloseAuth" class="btn">閉じる</button>
+  </div>
+</section>
+
+<nav class="datebar">
+  <button id="btnPrevDay" class="btn small">◀</button>
+  <select id="dateSelect"></select>
+  <button id="btnNextDay" class="btn small">▶</button>
+  <button id="btnToday" class="btn small">本日</button>
+</nav>
+
+<nav class="tabs" id="mainTabs">
+  <button data-tab="today" class="active">本日</button>
+  <button data-tab="tickets">買い目</button>
+  <button data-tab="results">結果・収支</button>
+  <button data-tab="strategies">戦略</button>
+  <button data-tab="methods">方式比較</button>
+  <button data-tab="info">説明</button>
+</nav>
+
+<main id="view"></main>
+
+<div id="modal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-body">
+    <button id="btnCloseModal" class="btn close">✕ 閉じる</button>
+    <div id="modalContent"></div>
+  </div>
+</div>
+
+<footer class="foot">
+  <div>研究・仮想購入専用。実馬券購入・即PAT・自動投票の機能はありません。表示値は上流の封印済み出力の読み取りであり、未算出の値は推定で埋めません。</div>
+  <div id="buildInfo" class="small"></div>
+</footer>
+<script src="./app.js?v=1.0.0"></script>
+</body>
+</html>
