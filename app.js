@@ -1,7 +1,7 @@
 /* 競馬予想365｜中央競馬 (JRA) — public PWA shell. Contains NO race data, NO credentials.
    Data is read at runtime from the PRIVATE repo jra-daily-private-feed with a per-device read-only token. */
 "use strict";
-const APP_VERSION = "1.2.0";
+const APP_VERSION = "1.2.1";
 const P = "jra365_";                      // storage prefix: independent from the NAR app (nar_mobile_*)
 const K = { repo: P + "repo", token: P + "token", last: P + "last_valid", hidden: P + "hidden_strategies", prefs: P + "prefs", mode: P + "store_mode" };
 // J06: secrets/data can be kept only for this tab (sessionStorage) instead of the device (localStorage).
@@ -211,6 +211,14 @@ function okMark(v) { return v === true ? '<span class="badge g">一致</span>' :
 function rateRow(name, a, extra = "") {
   if (!a) return "";
   return `<tr><td class="l">${name}</td><td>${a.races ?? a.tickets ?? "—"}</td><td>${a.hits ?? "—"}</td><td>${a.hit_rate == null ? "—" : pct(a.hit_rate)}</td><td>${yen(a.stake)}</td><td>${yen(a.payout)}</td><td>${a.net == null ? "—" : yen(a.net)}</td><td>${a.roi == null ? "—" : pct(a.roi, 2)}</td><td>${yen(a.max_payout)}</td>${extra}</tr>`;
+}
+// 単勝・複勝（同じ本命1頭）を並べて表示。複勝の値が無い場合は補完せず「未算出」と表示する
+function wpRows(name, a, extra = "") {
+  if (!a) return "";
+  const p = a.place, ps = p ? (p.settled ?? p.races) : 0;
+  const pr = ps ? rateRow(`${name}<div class="small">複勝</div>`, { ...p, races: ps }, extra)
+    : `<tr><td class="l">${name}<div class="small">複勝</div></td><td colspan="8" class="small">未算出</td>${extra}</tr>`;
+  return rateRow(`${name}<div class="small">単勝</div>`, a, extra) + pr;
 }
 const RATE_HEAD = (first, extra = "") => `<thead><tr><th class="l">${first}</th><th>対象</th><th>的中</th><th>的中率</th><th>投資</th><th>払戻</th><th>収支</th><th>回収率</th><th>最高払戻</th>${extra}</tr></thead>`;
 function flagBadges(f) {
@@ -450,7 +458,7 @@ function renderCumulative() {
   const hp = (a) => a ? `<div class="small">最高払戻 ${yen(a.max_payout)}・1千円以上 ${a.hp1000_n}回（寄与${pct(a.hp1000_share)}）・1万円以上 ${a.hp10000_n}回（寄与${pct(a.hp10000_share)}）</div>` : "";
   const tot = (lbl, a) => a ? `<div class="cards">${card(`${lbl} 投資`, yen(a.stake))}${card("払戻", yen(a.payout))}${card("収支", yen(a.net), a.net >= 0 ? "pos" : "neg")}${card("回収率（全払戻込み）", a.roi == null ? "—" : pct(a.roi, 2))}${card("的中率", pct(a.hit_rate))}${card("点数", `${a.tickets}点`)}</div>${hp(a)}` : "";
   const dimTable = (name, obj) => { const e = Object.entries(obj || {}); if (!e.length) return ""; return `<details><summary>${name}別</summary><div class="tablewrap"><table><thead><tr><th class="l">${name}</th><th>点数</th><th>的中</th><th>的中率</th><th>投資</th><th>払戻</th><th>収支</th><th>回収率</th><th>最高払戻</th><th>1万円以上</th></tr></thead><tbody>${e.sort((x, y) => (y[1].stake - x[1].stake)).map(([k, a]) => `<tr><td class="l">${esc(k)}</td><td>${a.tickets}</td><td>${a.hits}</td><td>${pct(a.hit_rate)}</td><td>${yen(a.stake)}</td><td>${yen(a.payout)}</td><td>${yen(a.net)}</td><td>${a.roi == null ? "—" : pct(a.roi, 2)}</td><td>${yen(a.max_payout)}</td><td>${a.hp10000_n ?? 0}回</td></tr>`).join("")}</tbody></table></div></details>`; };
-  const mt = (obj, names) => { const e = Object.entries(obj || {}); if (!e.length) return '<div class="small">精算済みの方式別成績はまだありません</div>'; return `<div class="tablewrap"><table>${RATE_HEAD("方式・モデル", "<th>日数</th>")}<tbody>${e.map(([k, a]) => rateRow(esc(names[k] || k), a, `<td>${a.days}</td>`)).join("")}</tbody></table></div>`; };
+  const mt = (obj, names) => { const e = Object.entries(obj || {}); if (!e.length) return '<div class="small">精算済みの方式別成績はまだありません</div>'; return `<div class="tablewrap"><table>${RATE_HEAD("方式・モデル", "<th>日数</th>")}<tbody>${e.map(([k, a]) => wpRows(esc(names[k] || k), a, `<td>${a.days}</td>`)).join("")}</tbody></table></div>`; };
   return `<div class="section-title">累積成績（前向き仮想・精算済みのみ）</div>
     <div class="small">主指標＝全払戻込み回収率（高配当を除外しません。高配当は発生回数と払戻寄与率を併記）。速報・確報・訂正・障害日・T-5未封印は日別に区分を保持します。</div>${svg}
     ${tot("全期間（重複排除後）", c.total_dedup)}${tot("全期間（戦略別原本合計）", c.total_raw)}
@@ -462,8 +470,8 @@ function renderCumulative() {
     <div class="tablewrap"><table><thead><tr><th class="l">月</th><th class="l">集計</th><th>点数</th><th>的中</th><th>投資</th><th>払戻</th><th>収支</th><th>回収率</th></tr></thead><tbody>
     ${Object.keys(c.months_dedup || {}).sort().reverse().flatMap((m) => [["重複排除後", c.months_dedup[m]], ["戦略別合計", (c.months_raw || {})[m]]].filter(([, a]) => a).map(([l, a]) => `<tr><td class="l">${m.slice(0, 4)}/${m.slice(4)}</td><td class="l">${l}</td><td>${a.tickets}</td><td>${a.hits}</td><td>${yen(a.stake)}</td><td>${yen(a.payout)}</td><td>${yen(a.net)}</td><td>${a.roi == null ? "—" : pct(a.roi, 2)}</td></tr>`)).join("") || '<tr><td class="l" colspan="8">—</td></tr>'}
     </tbody></table></div>
-    <details><summary>方式A・B・C・D別（本命単勝100円・累積）</summary>${mt(c.methods, METHOD_NAMES)}</details>
-    <details><summary>モデル別（本命単勝100円・累積）</summary>${mt(c.models, {})}</details>
+    <details><summary>方式A・B・C・D別（本命の単勝・複勝 各100円・累積）</summary>${mt(c.methods, METHOD_NAMES)}</details>
+    <details><summary>モデル別（本命の単勝・複勝 各100円・累積）</summary>${mt(c.models, {})}</details>
     ${dimTable("購入戦略", c.by?.strategy)}${dimTable("券種", c.by?.bet)}${dimTable("競馬場", c.by?.venue)}${dimTable("戦略使用モデル", c.by?.model)}${dimTable("波乱度", c.by?.volatility)}${dimTable("予想段階", c.by?.stage)}${dimTable("精算区分", c.by?.settlement_kind)}
     ${dimTable("券種（重複排除後）", c.by_dedup?.bet)}${dimTable("競馬場（重複排除後）", c.by_dedup?.venue)}${dimTable("波乱度（重複排除後）", c.by_dedup?.volatility)}${dimTable("予想段階（重複排除後）", c.by_dedup?.stage)}`;
 }
@@ -528,13 +536,13 @@ function viewMethods() {
   const mdl = Object.entries(me.models || {});
   const up = us.models_35_flat_races;
   const md = us.method_d_35_flat_races;
-  return `<div class="section-title">AI予想方式の比較（本命＝各方式の1位・単勝100円）</div>
+  return `<div class="section-title">AI予想方式の比較（本命＝各方式の1位・単勝／複勝 各100円）</div>
     <div class="cards">${card("A 市場オッズ単独", esc(m.A_market || "—"))}${card("B 365 AI単独", esc(m.B_ai_only || "—"))}${card("C M12市場融合", esc(m.C_m12_fusion || "—"))}${card("D 生成AI判断", esc(m.D_generative_ai || "—"))}</div>
     <div class="small">${esc(me.basis || "")}。同一レース・同一時点で比較し、未接続の方式は他方式で代用しません。全払戻込み（高配当除外なし）。</div>
-    <div class="tablewrap"><table>${RATE_HEAD("方式")}<tbody>${meth.map(([k, a]) => rateRow(esc(METHOD_NAMES[k] || k), a)).join("")}</tbody></table></div>
+    <div class="tablewrap"><table>${RATE_HEAD("方式")}<tbody>${meth.map(([k, a]) => wpRows(esc(METHOD_NAMES[k] || k), a)).join("")}</tbody></table></div>
     ${md && md.candidate_subset ? `<div class="small">方式D 生成AIが「購入候補」とした${md.candidate_subset.tickets}R：${md.candidate_subset.hits}的中・投資${yen(md.candidate_subset.stake_yen)}・払戻${yen(md.candidate_subset.payout_yen)}・回収率${pct(md.candidate_subset.roi, 2)}（上流算出値）</div>` : ""}
     <div class="cards">${card("対象レース", rs.length)}${card("B(F6)・C本命一致", `${agreeBC}R`)}</div>
-    <details><summary>方式B AI単独：モデル別</summary><div class="tablewrap"><table>${RATE_HEAD("モデル")}<tbody>${mdl.map(([k, a]) => rateRow(esc(k), a)).join("") || '<tr><td class="l" colspan="9">—</td></tr>'}</tbody></table></div></details>
+    <details><summary>方式B AI単独：モデル別</summary><div class="tablewrap"><table>${RATE_HEAD("モデル")}<tbody>${mdl.map(([k, a]) => wpRows(esc(k), a)).join("") || '<tr><td class="l" colspan="9">—</td></tr>'}</tbody></table></div></details>
     ${up ? `<details><summary>確率精度（上流算出：logloss・Brier・3着内包含）</summary><div class="tablewrap"><table><thead><tr><th class="l">モデル</th><th>logloss</th><th>Brier</th><th>本命的中</th><th>1着が上位3内</th><th>回収率</th></tr></thead><tbody>
       ${Object.entries(up).map(([k, a]) => `<tr><td class="l">${esc(k)}</td><td>${num(a.logloss_win, 4)}</td><td>${num(a.brier_win, 4)}</td><td>${a.top1_win_hits}/${a.races}</td><td>${pct(a.top3_contain_rate)}</td><td>${pct(a.top1_100yen_roi, 2)}</td></tr>`).join("")}</tbody></table></div></details>` : ""}
     <div class="section-title">レース別の本命（🏆＝1着）</div>
