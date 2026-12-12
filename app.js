@@ -1,16 +1,20 @@
 /* 競馬予想365｜中央競馬 (JRA) — public PWA shell. Contains NO race data, NO credentials.
    Data is read at runtime from the PRIVATE repo jra-daily-private-feed with a per-device read-only token. */
 "use strict";
-const APP_VERSION = "1.1.0";
+const APP_VERSION = "1.2.0";
 const P = "jra365_";                      // storage prefix: independent from the NAR app (nar_mobile_*)
-const K = { repo: P + "repo", token: P + "token", last: P + "last_valid", hidden: P + "hidden_strategies", prefs: P + "prefs" };
+const K = { repo: P + "repo", token: P + "token", last: P + "last_valid", hidden: P + "hidden_strategies", prefs: P + "prefs", mode: P + "store_mode" };
+// J06: secrets/data can be kept only for this tab (sessionStorage) instead of the device (localStorage).
+// Both are per-ORIGIN: other apps on the same github.io origin can read them, see 説明 > 安全設計.
+const STORE_MODE = localStorage.getItem(K.mode) === "session" ? "session" : "local";
+const SEC = STORE_MODE === "session" ? sessionStorage : localStorage;
 const DEFAULT_REPO = "shigetakamatsumoto-ops/jra-daily-private-feed";
 const REFRESH_SEC = 30;
 const STALE_PUBLISH_MIN = 6;              // feed older than this while races remain = stale warning
 
 const S = {
   repo: localStorage.getItem(K.repo) || DEFAULT_REPO,
-  token: localStorage.getItem(K.token) || "",
+  token: SEC.getItem(K.token) || "",
   today: todayJst(), date: todayJst(), dates: [],
   data: null, cum: null, strategies: null, strategiesDate: null,
   fetchError: "", lastFetchOk: null, fromCache: false,
@@ -51,21 +55,59 @@ function remain(iso) {
 const LOCAL_TEST = /^(localhost|127\.0\.0\.1)$/.test(location.hostname) && new URLSearchParams(location.search).get("localdata") === "1";
 if (LOCAL_TEST) S.token = S.token || "LOCAL_TEST";
 
+/* Error classes (never include the token): AUTH 401 / NO_ACCESS repo-404 / FORBIDDEN 403 / RATE_LIMIT / NOT_FOUND file-404 / NETWORK / PARSE / HTTP */
+function apiErr(kind, msg, path, status) { const e = new Error(msg); e.kind = kind; e.path = path; e.status = status; if (kind === "NOT_FOUND") e.code = 404; return e; }
+const ERR_JA = {
+  AUTH: "認証失敗（401）：トークンが無効・期限切れ・入力誤りです。🔑から再設定してください。",
+  NO_ACCESS: "アクセス不可（404）：このトークンでは非公開リポジトリが見えません。トークンの対象リポジトリに jra-daily-private-feed が含まれているか、リポジトリ名が正しいか確認してください（GitHubは権限のない非公開リポジトリを「存在しない」と返します）。",
+  FORBIDDEN: "権限不足（403）：トークンに Contents: Read-only 権限がありません。",
+  RATE_LIMIT: "GitHub API の利用制限に達しました。しばらく待つと自動で再取得します。",
+  NETWORK: "通信障害：ネットワークに接続できません。",
+  PARSE: "データ解析失敗：配信ファイルを読み取れませんでした（配信途中の可能性）。",
+  HTTP: "GitHub API エラー",
+};
+async function ghFetch(url, path) {
+  let r;
+  try {
+    r = await fetch(url, { cache: "no-store", headers: { Authorization: `Bearer ${S.token}`, Accept: "application/vnd.github.raw+json", "X-GitHub-Api-Version": "2022-11-28" } });
+  } catch (e) { throw apiErr("NETWORK", ERR_JA.NETWORK, path, 0); }
+  if (r.ok) return r;
+  const rem = r.headers.get("x-ratelimit-remaining");
+  if (r.status === 401) throw apiErr("AUTH", ERR_JA.AUTH, path, 401);
+  if (r.status === 429 || (r.status === 403 && rem === "0")) throw apiErr("RATE_LIMIT", ERR_JA.RATE_LIMIT, path, r.status);
+  if (r.status === 403) throw apiErr("FORBIDDEN", ERR_JA.FORBIDDEN, path, 403);
+  if (r.status === 404) throw apiErr("NOT_FOUND", `NOT_FOUND ${path}`, path, 404);
+  throw apiErr("HTTP", `${ERR_JA.HTTP} HTTP ${r.status}（${path}）`, path, r.status);
+}
 async function getJson(path) {
   if (LOCAL_TEST) {
-    const r = await fetch(`./${path}?t=${Date.now()}`, { cache: "no-store" });
-    if (r.status === 404) { const e = new Error(`NOT_FOUND ${path}`); e.code = 404; throw e; }
-    if (!r.ok) throw new Error(`HTTP_${r.status} ${path}`);
-    return r.json();
+    let r;
+    try { r = await fetch(`./${path}?t=${Date.now()}`, { cache: "no-store" }); } catch (e) { throw apiErr("NETWORK", ERR_JA.NETWORK, path, 0); }
+    if (r.status === 404) throw apiErr("NOT_FOUND", `NOT_FOUND ${path}`, path, 404);
+    if (!r.ok) throw apiErr("HTTP", `HTTP_${r.status} ${path}`, path, r.status);
+    try { return await r.json(); } catch (e) { throw apiErr("PARSE", ERR_JA.PARSE, path, 200); }
   }
-  if (!S.token) throw new Error("AUTH_REQUIRED");
-  const r = await fetch(`https://api.github.com/repos/${S.repo}/contents/${path}?ref=main&t=${Date.now()}`, {
-    cache: "no-store",
-    headers: { Authorization: `Bearer ${S.token}`, Accept: "application/vnd.github.raw+json", "X-GitHub-Api-Version": "2022-11-28" },
-  });
-  if (r.status === 404) { const e = new Error(`NOT_FOUND ${path}`); e.code = 404; throw e; }
-  if (!r.ok) throw new Error(`HTTP_${r.status} ${path}`);
-  return r.json();
+  if (!S.token) throw apiErr("AUTH", "AUTH_REQUIRED", path, 0);
+  const r = await ghFetch(`https://api.github.com/repos/${S.repo}/contents/${path}?ref=main&t=${Date.now()}`, path);
+  try { return await r.json(); } catch (e) { throw apiErr("PARSE", ERR_JA.PARSE, path, 200); }
+}
+// A 404 on a file is only "no data" when the repository itself is visible to this token.
+async function repoVisible() {
+  if (LOCAL_TEST) return true;
+  try { await ghFetch(`https://api.github.com/repos/${S.repo}?t=${Date.now()}`, "(repository)"); return true; }
+  catch (e) { if (e.kind === "NOT_FOUND") return false; throw e; }
+}
+async function diagnose() {
+  const out = [];
+  const step = async (name, fn) => { try { const m = await fn(); out.push(`✔ ${name}${m ? "：" + m : ""}`); return true; } catch (e) { out.push(`✖ ${name}：${e.kind || ""} ${e.status ?? ""} ${e.kind === "NOT_FOUND" ? "なし" : esc(e.message)}`); return false; } };
+  out.push(`アプリ v${APP_VERSION}／取得先 https://api.github.com/repos/${esc(S.repo)}/contents/…?ref=main／トークン ${S.token ? "設定済み（内容は表示しません）" : "未設定"}／保存方式 ${STORE_MODE}`);
+  if (await step("リポジトリへのアクセス", async () => { if (!(await repoVisible())) throw apiErr("NO_ACCESS", ERR_JA.NO_ACCESS, "(repository)", 404); return S.repo; })) {
+    await step("data/index.json", async () => { const j = await getJson("data/index.json"); return `最新 ${j.latest_date}・${(j.available_dates || []).length}日分`; });
+    await step(`data/daily/${S.date}.json`, async () => { const j = await getJson(`data/daily/${S.date}.json`); return `${j.schema_version}・${(j.races || []).length}R・配信 ${hms(j.published_at_jst)}`; });
+    await step("data/cumulative_stats.json", async () => { const j = await getJson("data/cumulative_stats.json"); return j.schema_version; });
+  }
+  if ("serviceWorker" in navigator) { const rg = await navigator.serviceWorker.getRegistration("./"); out.push(`Service Worker：${rg ? (rg.active ? "有効" : "登録中") : "未登録"}（データはキャッシュしません）`); }
+  return out;
 }
 
 async function refresh(manual) {
@@ -75,21 +117,23 @@ async function refresh(manual) {
     try {
       const idx = await getJson("data/index.json");
       S.dates = (idx.available_dates || []).slice().sort().reverse();
-    } catch (e) { if (e.code !== 404) throw e; }
+    } catch (e) { if (e.kind !== "NOT_FOUND") throw e; if (!(await repoVisible())) throw apiErr("NO_ACCESS", ERR_JA.NO_ACCESS, "(repository)", 404); }
     let d = null;
     try { d = await getJson(`data/daily/${S.date}.json`); }
-    catch (e) { if (e.code !== 404) throw e; }
+    catch (e) { if (e.kind !== "NOT_FOUND") throw e; if (!(await repoVisible())) throw apiErr("NO_ACCESS", ERR_JA.NO_ACCESS, "(repository)", 404); }
     S.data = d;
-    S.fromCache = false;
+    S.fromCache = false; S.errKind = "";
     S.lastFetchOk = new Date().toISOString();
-    S.fetchError = d ? "" : `${dLabel(S.date)} の配信データはありません（非開催日または未生成）`;
-    if (d && d.date === S.today) { try { localStorage.setItem(K.last, JSON.stringify(d)); } catch {} }
+    S.fetchError = d ? "" : `${dLabel(S.date)} の配信データはありません（リポジトリ接続は正常。非開催日または未生成）${S.dates.length ? `。配信済みの日付：${S.dates.slice(0, 5).map(dLabel).join("、")}` : ""}`;
+    if (d && d.date === S.today) { try { SEC.setItem(K.last, JSON.stringify(d)); } catch {} }
     try { S.cum = await getJson("data/cumulative_stats.json"); } catch {}
-    if (S.tab === "strategies" && S.strategiesDate !== S.date) await loadStrategies();
+    if (S.strategiesDate !== S.date) await loadStrategies();   // purchase conditions are shown on tickets too
   } catch (e) {
-    S.fetchError = `取得失敗: ${e.message}（${hms(new Date().toISOString())}）`;
+    S.errKind = e.kind || "HTTP";
+    S.fetchError = `取得失敗：${e.kind === "NOT_FOUND" ? esc(e.message) : e.message}（${hms(new Date().toISOString())}）`;
+    if (e.kind === "AUTH" || e.kind === "NO_ACCESS" || e.kind === "FORBIDDEN") $("authPanel").classList.remove("hidden");
     if (!S.data) {
-      try { const c = JSON.parse(localStorage.getItem(K.last) || "null"); if (c && c.date === S.date) { S.data = c; S.fromCache = true; } } catch {}
+      try { const c = JSON.parse(SEC.getItem(K.last) || "null"); if (c && c.date === S.date) { S.data = c; S.fromCache = true; } } catch {}
     } else S.fromCache = true;
   }
   render();
@@ -160,6 +204,34 @@ function renderBanner() {
   b.innerHTML = msg;
 }
 
+const UP_STATE = { RUNNING: ["稼働中", "g"], DELAYED: ["更新遅延", "y"], STOPPED: ["停止の疑い", "r"], RESULTS_DELAYED: ["結果取得遅延", "r"],
+  FINISHED: ["本日完了", "g"], FINISHED_WITH_GAPS: ["完了（欠損あり）", "y"], WAITING_RESULTS: ["結果待ち", "b"] };
+const KIND_JA = { PRELIMINARY: "速報", CONFIRMED: "確報", CORRECTION: "訂正", OWN_HR_CHECK: "自前照合（上流精算前）" };
+function okMark(v) { return v === true ? '<span class="badge g">一致</span>' : v === false ? '<span class="badge r">不一致</span>' : '<span class="badge w">照合不可</span>'; }
+function rateRow(name, a, extra = "") {
+  if (!a) return "";
+  return `<tr><td class="l">${name}</td><td>${a.races ?? a.tickets ?? "—"}</td><td>${a.hits ?? "—"}</td><td>${a.hit_rate == null ? "—" : pct(a.hit_rate)}</td><td>${yen(a.stake)}</td><td>${yen(a.payout)}</td><td>${a.net == null ? "—" : yen(a.net)}</td><td>${a.roi == null ? "—" : pct(a.roi, 2)}</td><td>${yen(a.max_payout)}</td>${extra}</tr>`;
+}
+const RATE_HEAD = (first, extra = "") => `<thead><tr><th class="l">${first}</th><th>対象</th><th>的中</th><th>的中率</th><th>投資</th><th>払戻</th><th>収支</th><th>回収率</th><th>最高払戻</th>${extra}</tr></thead>`;
+function flagBadges(f) {
+  if (!f) return "";
+  return [f.settlement_kind ? `<span class="badge ${f.settlement_kind === "CONFIRMED" ? "g" : "y"}">${KIND_JA[f.settlement_kind] || esc(f.settlement_kind)}</span>` : '<span class="badge w">未精算</span>',
+    f.corrections ? `<span class="badge y">訂正${f.corrections}</span>` : "", f.incident_day ? '<span class="badge r">障害日</span>' : "",
+    f.t5_missed_races ? `<span class="badge r">T-5未封印${f.t5_missed_races}R</span>` : "", f.t5_sealed_races ? `<span class="badge g">T-5確定${f.t5_sealed_races}R</span>` : ""].join("");
+}
+function upstreamPanel(d) {
+  const u = d.ops?.upstream; if (!u) return "";
+  const [lb, c] = UP_STATE[u.state] || [u.state, "w"];
+  const nx = u.next_acquisition ? `${hm(u.next_acquisition.planned_at_jst)}（${esc(u.next_acquisition.slot)}）` : "予定なし";
+  return `<div class="section-title">上流（Antigravity）自動運用の状態</div>
+  <div class="small">上流：<span class="badge ${c}">${lb}</span>${u.silent_min != null ? ` 日中取得の最終記録 ${hms(u.intraday_ledger_last_jst)}（${u.silent_min}分前）` : ""}${(u.incident_reports || []).length ? ' <span class="badge r">障害記録あり</span>' : ""}</div>
+  <div class="cards">
+    ${card("最終オッズ取得", hms(u.last_odds_acquired_at_jst))}${card("最終予想更新", hms(u.last_prediction_update_jst))}${card("最終配信", hms(d.published_at_jst))}
+    ${card("次回取得予定", nx)}${card("取得枠（T60〜T5・確定）", `${u.captured_slots}/${u.due_slots}<div class="small">予定${u.planned_slots}枠中・期限到来${u.due_slots}</div>`)}
+    ${card("T-5封印", `${u.t5_sealed}/${u.t5_due}R`)}${card("結果取得", `${u.results_races}/${u.total_races}R`)}
+    ${card("精算", `${u.settled_races}/${u.total_races}R<div class="small">${esc(KIND_JA[u.settlement] || u.settlement || "未精算")}</div>`)}
+  </div>`;
+}
 function card(k, v, cls = "") { return `<div class="card"><div class="k">${k}</div><div class="v ${cls}">${v}</div></div>`; }
 
 function pnlCards(s) {
@@ -168,7 +240,7 @@ function pnlCards(s) {
   return `<div class="cards">
     ${card("仮想購入金額", yen(s.stake))}${card("払戻金額", s.settled ? yen(s.payout) : "精算待ち")}
     ${card("返還金額", s.settled ? yen(s.refund) : "—")}${card("純収支（精算済）", net == null ? "精算待ち" : yen(net), cls)}
-    ${card("回収率", s.roi == null ? "—" : pct(s.roi))}${card("的中率", s.hit_rate == null ? "—" : pct(s.hit_rate))}
+    ${card("回収率", s.roi == null ? "—" : pct(s.roi, 2))}${card("的中率", s.hit_rate == null ? "—" : pct(s.hit_rate))}
     ${card("購入点数", `${s.tickets}点`)}${card("的中点数", s.settled ? `${s.hits}点` : "—")}
   </div><div class="small">精算済み ${s.settled}/${s.tickets}点。回収率＝払戻÷（精算済み購入額−返還額）。全払戻込み（高配当除外なし）${s.settled ? `。最高払戻 ${yen(s.max_payout)}・1万円以上払戻の寄与率 ${pct(s.high_payout_share)}` : ""}。</div>`;
 }
@@ -181,7 +253,7 @@ function viewToday() {
   const pnl = s[S.pnlMode === "dedup" ? "virtual_dedup" : "virtual_by_strategy_raw"];
   return `
   <div class="section-title">本日の運用状況　${dLabel(d.date)}</div>
-  <div class="small">開催：${(d.venues || []).map(esc).join("・") || "—"}　自動運用：<span class="badge ${health[1]}">${health[0]}</span> ${(ops.issues || []).map((i) => `<span class="badge ${i.level === "error" ? "r" : i.level === "warn" ? "y" : "b"}">${esc(i.text)}</span>`).join("")}</div>
+  <div class="small">開催：${(d.venues || []).map(esc).join("・") || "—"}　総合：<span class="badge ${health[1]}">${health[0]}</span> 上流：<span class="badge ${(UP_STATE[ops.upstream?.state] || ["", "w"])[1]}">${esc((UP_STATE[ops.upstream?.state] || [ops.upstream?.state || "—"])[0])}</span> 配信：<span class="badge ${d.date === S.today && (Date.now() - new Date(d.published_at_jst).getTime()) / 60000 > STALE_PUBLISH_MIN && (d.races || []).some((r) => !r.started) ? "y" : "g"}">${hms(d.published_at_jst)}</span> ${flagBadges(d.day_flags)} ${(ops.issues || []).map((i) => `<span class="badge ${i.level === "error" ? "r" : i.level === "warn" ? "y" : "b"}">${esc(i.text)}</span>`).join("")}</div>
   <div class="cards">
     ${card("全レース数", s.total_races ?? "—")}${card("予想生成済み", s.predicted_races ?? "—")}
     ${card("買い目あり", `${s.buy_races ?? "—"}<div class="small">🟢確定${s.final_buy_races ?? 0}／🟡暫定${s.provisional_buy_races ?? 0}</div>`)}${card("見送り", s.skip_races ?? "—")}
@@ -189,8 +261,9 @@ function viewToday() {
     ${card("精算済み", s.settled_races ?? "—")}${card("最終データ更新", hms(d.published_at_jst))}
     ${card("最終オッズ取得", hms(s.last_odds_acquired_at_jst))}${card("次回配信更新", next)}
     ${card("次回オッズ取得予定", odNext)}${card("予想封印（暫定）", `${hms(src.bundle && src.bundle.sealed_at_jst)}<div class="small">${esc(src.bundle ? src.bundle.point : "")}</div>`)}
-    ${card("T-5確定済み", `${src.t5 ? src.t5.sealed_races : 0}R<div class="small">未封印発走 ${src.t5 ? src.t5.missed_races : 0}R</div>`)}${card("精算", src.settlement && src.settlement.available ? (src.settlement.report_type === "CONFIRMED" ? "確報" : "速報") + " " + hm(src.settlement.settled_at_jst) : "16:58速報・17:30確報予定")}
+    ${card("T-5確定済み", `${src.t5 ? src.t5.sealed_races : 0}R<div class="small">未封印発走 ${src.t5 ? src.t5.missed_races : 0}R</div>`)}${card("精算", src.settlement && src.settlement.available ? `${KIND_JA[src.settlement.report_type] || esc(src.settlement.report_type)} ${hm(src.settlement.settled_at_jst)}<div class="small">上流原本${src.settlement.legit ? "・検証✔" : "・検証✖"}</div>` : (d.day_flags?.settlement_source === "OWN_HR_CHECK" ? "自前照合のみ<div class=\"small\">上流精算待ち</div>" : "上流の精算待ち"))}
   </div>
+  ${upstreamPanel(d)}
   <div class="section-title">本日の仮想収支</div>
   <div class="chips"><button class="chip ${S.pnlMode === "dedup" ? "active" : ""}" data-pnl="dedup">重複排除後</button><button class="chip ${S.pnlMode === "raw" ? "active" : ""}" data-pnl="raw">戦略別原本合計</button></div>
   ${pnlCards(pnl)}
@@ -297,6 +370,7 @@ function openRace(id, silent) {
       ${card("出走頭数", `${r.starters}頭`)}${card("馬場／天候", `${esc(r.going || "—")}／${esc(r.weather || "—")}`)}
       ${card("波乱度", r.volatility ? `${esc(r.volatility)}<div class="small">${esc(r.regime || "")}</div>` : '<span class="small">未算出</span>')}${card("予測信頼度", r.confidence ?? '<span class="small">未算出</span>')}
       ${card("予想段階", `${r.forecast_stage === "T5_FINAL" ? "🟢" : r.forecast_stage === "T5_MISSED" ? "🔴" : "🟡"} <span style="font-size:13px">${esc(r.forecast_stage_label || "")}</span>`)}
+      ${card("朝予想／T-5確定予想", `朝：${esc(S.data.sources?.bundle?.point || "—")} ${hms(S.data.sources?.bundle?.sealed_at_jst)}<div class="small">T-5：${r.t5_seal ? `${hms(r.t5_seal.sealed_at_jst)}封印${r.t5_seal.files_ok ? "" : "（SHA不一致）"}` : "未封印"}</div>`)}
       ${card("日中取得", ["T60", "T30", "T10", "T5"].map((k) => `${k}:${r.intraday_slots && r.intraday_slots[k] ? (r.intraday_slots[k] === "CAPTURED" ? "✔" : "✖") : "—"}`).join(" "))}
       ${card("オッズ取得時刻", o ? `${hms(o.acquired_at_jst)}<div class="small">${esc(o.slot)}・発表${hm(o.announced_at_jst)}・${o.age_min}分前${o.stale ? " ⚠古い" : ""}</div>` : '<span class="small">未取得</span>')}
     </div>
@@ -325,7 +399,10 @@ function ticketHtml(t, r) {
     最新オッズ ${t.current_odds ?? "—"}${r.odds ? `（${esc(r.odds.slot)} ${hms(r.odds.acquired_at_jst)}）` : ""}<br>
     戦略 <b>${esc(t.strategy_key)}</b> ${esc(t.strategy_name || "")}<br>使用モデル ${esc(t.model || "—")}　判定 ${esc(t.decision_point || "")}（${hms(S.data.sources?.bundle?.sealed_at_jst || S.data.sources?.decision?.sealed_at_jst)}封印）${t.upstream_status ? `・エンジン状態「${esc(t.upstream_status)}」` : ""}<br>
     ${t.n_strategies_same_ticket > 1 ? `一致戦略：${t.same_ticket_strategies.map(esc).join(", ")}<br>` : ""}
-    ${t.result ? `結果 ${lb}　払戻 ${yen(t.payout)}　返還 ${yen(t.refund)}（${esc(t.report_type || "")}）` : ""}</div></div>`;
+    ${(() => { const st = (S.strategies || []).find((x) => x.key === t.strategy_key); return st && st.summary ? `購入理由・適用条件：${esc(st.summary)}<br>` : ""; })()}
+    ${(() => { const nums = String(t.combo).split(/[->]/).map(Number); const h = (r.horses || []).find((x) => x.num === nums[0]); return t.bet === "WIN" && h ? `単勝確率 ${pct(h.fused_win_prob)}・複勝確率 ${pct(h.place_hit_prob)}・複勝期待回収率 ${h.place_ev == null ? NA : pct(h.place_ev, 0)}<br>` : ""; })()}
+    予想段階：${t.stage === "T5_FINAL" ? "T-5確定予想" : t.stage === "T5_MISSED" ? "朝予想（T-5未封印のまま）" : "朝予想（暫定）"}<br>
+    ${t.result ? `結果 ${lb}　払戻 ${yen(t.payout)}　返還 ${yen(t.refund)}（${esc(KIND_JA[t.report_type] || t.report_type || "")}）` : ""}</div></div>`;
 }
 
 function viewTickets() {
@@ -336,18 +413,31 @@ function viewTickets() {
 }
 
 function viewResults() {
-  const d = S.data;
+  const d = S.data, src = d.sources || {}, se = src.settlement || {}, us = se.summary || {};
   const rs = (d.races || []).filter((r) => r.started || r.result);
   const rows = rs.map((r) => {
     const t = r.tickets || []; const st = t.reduce((a, x) => a + x.stake, 0); const pay = t.reduce((a, x) => a + (x.payout || 0), 0); const rf = t.reduce((a, x) => a + (x.refund || 0), 0);
     const win = r.result && r.result.payouts && r.result.payouts.WIN && r.result.payouts.WIN[0];
-    return `<tr data-race="${r.race_id}"><td class="l">${hm(r.post_time_jst)} ${esc(r.venue)}${r.race_no}R</td><td>${win ? esc(win.combination) : "—"}</td><td>${r.result ? (r.result.report_type === "CONFIRMED" ? "確定" : "速報") : "結果待ち"}</td><td>${t.length}</td><td>${yen(st)}</td><td>${r.result ? yen(pay) : "—"}</td><td>${r.result ? yen(rf) : "—"}</td></tr>`;
+    const stg = r.forecast_stage === "T5_FINAL" ? "T-5" : r.forecast_stage === "T5_MISSED" ? "朝(未封印)" : "朝";
+    return `<tr data-race="${r.race_id}"><td class="l">${hm(r.post_time_jst)} ${esc(r.venue)}${r.race_no}R</td><td>${win ? `${esc(win.combination)}<div class="small">${yen(win.payout_yen_100)}</div>` : "—"}</td><td>${r.result ? (KIND_JA[r.result.report_type] || esc(r.result.report_type)) : "結果待ち"}</td><td>${stg}</td><td>${t.length || "見送り"}</td><td>${t.length ? yen(st) : "—"}</td><td>${r.result && t.length ? yen(pay) : "—"}</td><td>${r.result && t.length ? yen(rf) : "—"}</td></tr>`;
   }).join("");
-  return `<div class="section-title">${dLabel(d.date)} 結果・仮想精算（戦略別原本）</div>
-    ${pnlCards(d.summary?.virtual_by_strategy_raw)}
+  const f = d.day_flags || {};
+  const legit = se.available ? `<div class="small">精算原本：${esc(se.dir || "")}（${esc(se.report_type_raw || se.report_type || "")}・${hms(se.settled_at_jst)}）<br>検証：${Object.entries(se.checks || {}).map(([k, v]) => `${esc({ payout_source_sha256_ok: "払戻原本SHA", same_prediction_bundle: "同一予想封印", race_date_ok: "開催日", real_betting_false: "実購入なし" }[k] || k)}${v === true ? "✔" : v === false ? "✖" : "—"}`).join("・")}　取り込み：${se.legit ? "採用" : "保留"}</div>` :
+    `<div class="small">上流の精算原本はまだありません${f.settlement_source === "OWN_HR_CHECK" ? "（公式払戻HRによる自前照合のみ表示）" : ""}。</div>`;
+  const recon = (d.reconcile || []).length ? `<details ${S.openRecon ? "open" : ""} id="reconBox"><summary>エンジン（上流精算）とアプリの一致検証 ${(d.reconcile || []).every((x) => x.ok !== false) ? '<span class="badge g">不一致なし</span>' : '<span class="badge r">不一致あり</span>'}</summary>
+    <div class="tablewrap"><table><thead><tr><th class="l">項目</th><th>アプリ</th><th>上流原本</th><th>判定</th></tr></thead><tbody>
+    ${d.reconcile.map((x) => `<tr><td class="l">${esc(x.item)}</td><td>${x.app ?? "—"}</td><td>${x.upstream ?? "—"}</td><td>${okMark(x.ok)}</td></tr>`).join("")}</tbody></table></div></details>` : "";
+  const ref = us.psr_ai_only_0820_by_strategy;
+  return `<div class="section-title">${dLabel(d.date)} 結果・仮想精算 ${flagBadges(f)}</div>
+    <div class="small">精算対象は<b>朝予想（${esc(f.forecast_basis || src.bundle?.point || "—")}・${hms(src.bundle?.sealed_at_jst)}封印）</b>の買い目です。T-5確定予想の精算：${f.t5_sealed_races ? `${f.t5_sealed_races}R` : "対象0R（T-5未封印）"}。両者は合算しません。</div>
+    ${legit}
+    <div class="section-title">戦略別原本合計</div>${pnlCards(d.summary?.virtual_by_strategy_raw)}
     <div class="section-title">重複排除後</div>${pnlCards(d.summary?.virtual_dedup)}
-    <div class="tablewrap"><table><thead><tr><th class="l">レース</th><th>1着</th><th>区分</th><th>点数</th><th>購入</th><th>払戻</th><th>返還</th></tr></thead><tbody>${rows || '<tr><td class="l" colspan="7">発走済みレースはまだありません</td></tr>'}</tbody></table></div>
-    ${(d.settlement_history || []).length ? `<div class="section-title">訂正履歴</div><div class="small">${d.settlement_history.map((h) => esc(h.ticket_id)).join("<br>")}</div>` : ""}
+    ${recon}
+    ${ref ? `<div class="small">参考（別系統・上記に含めない）：朝AI単独判定(08:20) ${ref.tickets}点・投資${yen(ref.stake_yen)}・払戻${yen(ref.payout_yen)}・回収率${pct(ref.roi, 2)}（上流算出値）</div>` : ""}
+    <div class="section-title">レース別</div>
+    <div class="tablewrap"><table><thead><tr><th class="l">レース</th><th>1着/単勝</th><th>区分</th><th>予想</th><th>点数</th><th>購入</th><th>払戻</th><th>返還</th></tr></thead><tbody>${rows || '<tr><td class="l" colspan="8">発走済みレースはまだありません</td></tr>'}</tbody></table></div>
+    ${(d.settlement_history || []).length ? `<div class="section-title">速報→確報・訂正履歴</div><div class="small">${d.settlement_history.map((h) => `${esc(h.kind)}：${esc(h.ticket_id)} ${yen(h.previous?.payout)}→${yen(h.corrected_to?.payout)}`).join("<br>")}</div>` : ""}
     ${renderCumulative()}`;
 }
 
@@ -356,13 +446,28 @@ function renderCumulative() {
   const days = (c.days_dedup || []).filter((x) => x.settled);
   let cum = 0; const pts = days.map((x) => (cum += x.net || 0));
   const svg = pts.length ? sparkline(pts) : '<div class="small">精算済みの前向き成績はまだありません（バックテスト成績は「戦略」タブに分離表示）</div>';
-  const dimTable = (name, obj) => { const e = Object.entries(obj || {}); if (!e.length) return ""; return `<details><summary>${name}別</summary><div class="tablewrap"><table><thead><tr><th class="l">${name}</th><th>点数</th><th>購入</th><th>払戻</th><th>収支</th><th>回収率</th><th>的中率</th></tr></thead><tbody>${e.map(([k, a]) => `<tr><td class="l">${esc(k)}</td><td>${a.tickets}</td><td>${yen(a.stake)}</td><td>${yen(a.payout)}</td><td>${yen(a.net)}</td><td>${a.roi == null ? "—" : pct(a.roi)}</td><td>${pct(a.hit_rate)}</td></tr>`).join("")}</tbody></table></div></details>`; };
-  return `<div class="section-title">累積成績（前向き仮想・精算済みのみ）</div>${svg}
-    <div class="tablewrap"><table><thead><tr><th class="l">日付</th><th>点数</th><th>精算</th><th>購入</th><th>払戻</th><th>収支</th><th>回収率</th></tr></thead><tbody>
-    ${(c.days_dedup || []).map((x) => `<tr><td class="l">${dLabel(x.date)}</td><td>${x.tickets ?? 0}</td><td>${x.settled ?? 0}</td><td>${yen(x.stake)}</td><td>${x.settled ? yen(x.payout) : "—"}</td><td>${x.net == null ? "—" : yen(x.net)}</td><td>${x.roi == null ? "—" : pct(x.roi)}</td></tr>`).join("")}
+  const info = Object.fromEntries((c.day_info || []).map((x) => [x.date, x]));
+  const hp = (a) => a ? `<div class="small">最高払戻 ${yen(a.max_payout)}・1千円以上 ${a.hp1000_n}回（寄与${pct(a.hp1000_share)}）・1万円以上 ${a.hp10000_n}回（寄与${pct(a.hp10000_share)}）</div>` : "";
+  const tot = (lbl, a) => a ? `<div class="cards">${card(`${lbl} 投資`, yen(a.stake))}${card("払戻", yen(a.payout))}${card("収支", yen(a.net), a.net >= 0 ? "pos" : "neg")}${card("回収率（全払戻込み）", a.roi == null ? "—" : pct(a.roi, 2))}${card("的中率", pct(a.hit_rate))}${card("点数", `${a.tickets}点`)}</div>${hp(a)}` : "";
+  const dimTable = (name, obj) => { const e = Object.entries(obj || {}); if (!e.length) return ""; return `<details><summary>${name}別</summary><div class="tablewrap"><table><thead><tr><th class="l">${name}</th><th>点数</th><th>的中</th><th>的中率</th><th>投資</th><th>払戻</th><th>収支</th><th>回収率</th><th>最高払戻</th><th>1万円以上</th></tr></thead><tbody>${e.sort((x, y) => (y[1].stake - x[1].stake)).map(([k, a]) => `<tr><td class="l">${esc(k)}</td><td>${a.tickets}</td><td>${a.hits}</td><td>${pct(a.hit_rate)}</td><td>${yen(a.stake)}</td><td>${yen(a.payout)}</td><td>${yen(a.net)}</td><td>${a.roi == null ? "—" : pct(a.roi, 2)}</td><td>${yen(a.max_payout)}</td><td>${a.hp10000_n ?? 0}回</td></tr>`).join("")}</tbody></table></div></details>`; };
+  const mt = (obj, names) => { const e = Object.entries(obj || {}); if (!e.length) return '<div class="small">精算済みの方式別成績はまだありません</div>'; return `<div class="tablewrap"><table>${RATE_HEAD("方式・モデル", "<th>日数</th>")}<tbody>${e.map(([k, a]) => rateRow(esc(names[k] || k), a, `<td>${a.days}</td>`)).join("")}</tbody></table></div>`; };
+  return `<div class="section-title">累積成績（前向き仮想・精算済みのみ）</div>
+    <div class="small">主指標＝全払戻込み回収率（高配当を除外しません。高配当は発生回数と払戻寄与率を併記）。速報・確報・訂正・障害日・T-5未封印は日別に区分を保持します。</div>${svg}
+    ${tot("全期間（重複排除後）", c.total_dedup)}${tot("全期間（戦略別原本合計）", c.total_raw)}
+    <div class="section-title">開催日別（重複排除後）</div>
+    <div class="tablewrap"><table><thead><tr><th class="l">日付</th><th class="l">区分</th><th>点数</th><th>精算</th><th>投資</th><th>払戻</th><th>収支</th><th>回収率</th></tr></thead><tbody>
+    ${(c.days_dedup || []).map((x) => `<tr><td class="l">${dLabel(x.date)}</td><td class="l">${flagBadges(info[x.date])}</td><td>${x.tickets ?? 0}</td><td>${x.settled ?? 0}</td><td>${yen(x.stake)}</td><td>${x.settled ? yen(x.payout) : "—"}</td><td>${x.net == null ? "—" : yen(x.net)}</td><td>${x.roi == null ? "—" : pct(x.roi, 2)}</td></tr>`).join("")}
     </tbody></table></div>
-    ${dimTable("戦略", c.by?.strategy)}${dimTable("競馬場", c.by?.venue)}${dimTable("券種", c.by?.bet)}${dimTable("モデル", c.by?.model)}${dimTable("波乱度", c.by?.volatility)}`;
+    <div class="section-title">月間</div>
+    <div class="tablewrap"><table><thead><tr><th class="l">月</th><th class="l">集計</th><th>点数</th><th>的中</th><th>投資</th><th>払戻</th><th>収支</th><th>回収率</th></tr></thead><tbody>
+    ${Object.keys(c.months_dedup || {}).sort().reverse().flatMap((m) => [["重複排除後", c.months_dedup[m]], ["戦略別合計", (c.months_raw || {})[m]]].filter(([, a]) => a).map(([l, a]) => `<tr><td class="l">${m.slice(0, 4)}/${m.slice(4)}</td><td class="l">${l}</td><td>${a.tickets}</td><td>${a.hits}</td><td>${yen(a.stake)}</td><td>${yen(a.payout)}</td><td>${yen(a.net)}</td><td>${a.roi == null ? "—" : pct(a.roi, 2)}</td></tr>`)).join("") || '<tr><td class="l" colspan="8">—</td></tr>'}
+    </tbody></table></div>
+    <details><summary>方式A・B・C・D別（本命単勝100円・累積）</summary>${mt(c.methods, METHOD_NAMES)}</details>
+    <details><summary>モデル別（本命単勝100円・累積）</summary>${mt(c.models, {})}</details>
+    ${dimTable("購入戦略", c.by?.strategy)}${dimTable("券種", c.by?.bet)}${dimTable("競馬場", c.by?.venue)}${dimTable("戦略使用モデル", c.by?.model)}${dimTable("波乱度", c.by?.volatility)}${dimTable("予想段階", c.by?.stage)}${dimTable("精算区分", c.by?.settlement_kind)}
+    ${dimTable("券種（重複排除後）", c.by_dedup?.bet)}${dimTable("競馬場（重複排除後）", c.by_dedup?.venue)}${dimTable("波乱度（重複排除後）", c.by_dedup?.volatility)}${dimTable("予想段階（重複排除後）", c.by_dedup?.stage)}`;
 }
+
 function sparkline(pts) {
   const w = 320, h = 80, mn = Math.min(0, ...pts), mx = Math.max(0, ...pts), sp = mx - mn || 1;
   const xy = pts.map((v, i) => `${(i / Math.max(1, pts.length - 1)) * w},${h - ((v - mn) / sp) * h}`).join(" ");
@@ -381,7 +486,7 @@ function viewStrategies() {
   const cnt = (k) => all.filter((s) => s.connection === k).length;
   const rows = list.slice(0, 300).map((s) => {
     const bt = s.backtest || {}; const td = s.today || {}; const [cl, cc] = conn[s.connection] || [s.connection, "w"];
-    return `<details><summary><label class="toggle" onclick="event.stopPropagation()"><input type="checkbox" data-strat="${esc(s.key)}" ${S.hidden.has(s.key) ? "" : "checked"}>表示</label>
+    return `<details><summary><label class="toggle" data-stop="1"><input type="checkbox" data-strat="${esc(s.key)}" ${S.hidden.has(s.key) ? "" : "checked"}>表示</label>
       <b>${esc(s.display_id)}</b> <span class="badge ${cc}">${cl}</span> ${esc(s.bet || "")} ${td.tickets ? `<span class="badge g">本日${td.tickets}点</span>` : ""}</summary>
       <table><tbody>
       <tr><td class="l">戦略名称</td><td class="l" style="white-space:normal">${esc(s.name)}</td></tr>
@@ -403,26 +508,37 @@ function viewStrategies() {
     <div class="small">${list.length}件${list.length > 300 ? "（先頭300件を表示。検索で絞り込んでください）" : ""}</div>${rows}`;
 }
 
+const METHOD_NAMES = { A_market: "A 市場オッズ単独（校正）", B_ai_f6: "B AI単独（F6）", B_ai_f7a: "B AI単独（F7a）", C_m12: "C M12融合", D_genai: "D 生成AI判断" };
 function viewMethods() {
-  const d = S.data; const m = d.sources?.methods || {};
+  const d = S.data; const m = d.sources?.methods || {}; const me = d.methods_eval || {};
+  const us = d.sources?.settlement?.summary || {};
   const rs = (d.races || []).filter((r) => r.model_status === "OK");
-  const M = { A: { hit: 0 }, B: { hit: 0 }, C: { hit: 0 }, D: { hit: 0 } }; let settled = 0, agreeBC = 0;
+  let agreeBC = 0;
+  const top = (hs, k) => hs.filter((h) => h[k] != null).sort((a, b) => b[k] - a[k] || a.num - b.num)[0];
   const rows = rs.map((r) => {
     const hs = (r.horses || []).filter((h) => !h.abnormal);
-    const A = hs.find((h) => h.market_rank === 1), B = hs.find((h) => h.ai_rank === 1), C = hs.find((h) => h.fused_rank === 1);
+    const A = top(hs, "p_market"), B = top(hs, "ai_win_prob"), C = top(hs, "fused_win_prob");
     const D = r.method_d ? { num: +r.method_d.pick, name: r.method_d.horse } : null;
     if (B && C && B.num === C.num) agreeBC++;
-    const w = r.result?.payouts?.WIN?.[0]?.combination;
-    if (w) { settled++; [["A", A], ["B", B], ["C", C], ["D", D]].forEach(([k, x]) => { if (x && +w === x.num) M[k].hit++; }); }
-    const c = (x) => (x ? `${x.num} ${esc(x.name)}` : "—");
-    return `<tr data-race="${r.race_id}"><td class="l">${hm(r.post_time_jst)} ${esc(r.venue)}${r.race_no}R</td><td class="l">${c(A)}</td><td class="l">${c(B)}</td><td class="l">${c(C)}</td><td class="l">${c(D)}</td><td>${w ?? "—"}</td></tr>`;
+    const w = r.result?.payouts?.WIN?.[0];
+    const c = (x) => (x ? `${w && +w.combination === x.num ? "🏆" : ""}${x.num} ${esc(x.name)}` : "—");
+    return `<tr data-race="${r.race_id}"><td class="l">${hm(r.post_time_jst)} ${esc(r.venue)}${r.race_no}R</td><td class="l">${c(A)}</td><td class="l">${c(B)}</td><td class="l">${c(C)}</td><td class="l">${c(D)}</td><td>${w ? `${esc(w.combination)}<div class="small">${yen(w.payout_yen_100)}</div>` : "—"}</td></tr>`;
   }).join("");
-  const hr = (k) => (settled ? `${M[k].hit}/${settled}（${((M[k].hit / settled) * 100).toFixed(1)}%）` : "結果待ち");
-  return `<div class="section-title">AI予想方式の比較（本命＝各方式の1位）</div>
-    <div class="cards">${card("A 市場オッズ単独", esc(m.A_market || "—"))}${card("B 365 AI単独", esc(m.B_ai_only || "—"))}${card("C M12市場融合", esc(m.C_m12_fusion || "—"))}${card("D 生成AI独自", esc(m.D_generative_ai || "—"))}</div>
-    <div class="small">同一レース・同一時点（予想封印 ${hms(d.sources?.bundle?.sealed_at_jst)}）で比較。A＝1番人気、B＝F6単独、C＝M12融合（T-5封印後はT-5値）、D＝発走前封印された生成AI判断。未接続の方式は他方式で代用しません。買い目・収支の方式別比較は、本アプリでは購入戦略（PSR）の仮想精算のみ表示し、方式別の仮想購入は未実装です。</div>
-    <div class="cards">${card("対象レース", rs.length)}${card("B・C本命一致", `${agreeBC}R`)}${card("本命的中 A", hr("A"))}${card("本命的中 B", hr("B"))}${card("本命的中 C", hr("C"))}${card("本命的中 D", hr("D"))}</div>
-    <div class="tablewrap"><table><thead><tr><th class="l">レース</th><th class="l">A 市場</th><th class="l">B AI</th><th class="l">C M12</th><th class="l">D 生成AI</th><th>1着</th></tr></thead><tbody>${rows}</tbody></table></div>
+  const meth = Object.entries(me.methods || {});
+  const mdl = Object.entries(me.models || {});
+  const up = us.models_35_flat_races;
+  const md = us.method_d_35_flat_races;
+  return `<div class="section-title">AI予想方式の比較（本命＝各方式の1位・単勝100円）</div>
+    <div class="cards">${card("A 市場オッズ単独", esc(m.A_market || "—"))}${card("B 365 AI単独", esc(m.B_ai_only || "—"))}${card("C M12市場融合", esc(m.C_m12_fusion || "—"))}${card("D 生成AI判断", esc(m.D_generative_ai || "—"))}</div>
+    <div class="small">${esc(me.basis || "")}。同一レース・同一時点で比較し、未接続の方式は他方式で代用しません。全払戻込み（高配当除外なし）。</div>
+    <div class="tablewrap"><table>${RATE_HEAD("方式")}<tbody>${meth.map(([k, a]) => rateRow(esc(METHOD_NAMES[k] || k), a)).join("")}</tbody></table></div>
+    ${md && md.candidate_subset ? `<div class="small">方式D 生成AIが「購入候補」とした${md.candidate_subset.tickets}R：${md.candidate_subset.hits}的中・投資${yen(md.candidate_subset.stake_yen)}・払戻${yen(md.candidate_subset.payout_yen)}・回収率${pct(md.candidate_subset.roi, 2)}（上流算出値）</div>` : ""}
+    <div class="cards">${card("対象レース", rs.length)}${card("B(F6)・C本命一致", `${agreeBC}R`)}</div>
+    <details><summary>方式B AI単独：モデル別</summary><div class="tablewrap"><table>${RATE_HEAD("モデル")}<tbody>${mdl.map(([k, a]) => rateRow(esc(k), a)).join("") || '<tr><td class="l" colspan="9">—</td></tr>'}</tbody></table></div></details>
+    ${up ? `<details><summary>確率精度（上流算出：logloss・Brier・3着内包含）</summary><div class="tablewrap"><table><thead><tr><th class="l">モデル</th><th>logloss</th><th>Brier</th><th>本命的中</th><th>1着が上位3内</th><th>回収率</th></tr></thead><tbody>
+      ${Object.entries(up).map(([k, a]) => `<tr><td class="l">${esc(k)}</td><td>${num(a.logloss_win, 4)}</td><td>${num(a.brier_win, 4)}</td><td>${a.top1_win_hits}/${a.races}</td><td>${pct(a.top3_contain_rate)}</td><td>${pct(a.top1_100yen_roi, 2)}</td></tr>`).join("")}</tbody></table></div></details>` : ""}
+    <div class="section-title">レース別の本命（🏆＝1着）</div>
+    <div class="tablewrap"><table><thead><tr><th class="l">レース</th><th class="l">A 市場</th><th class="l">B AI(F6)</th><th class="l">C M12</th><th class="l">D 生成AI</th><th>1着</th></tr></thead><tbody>${rows}</tbody></table></div>
     <div class="section-title">資金配分（研究用）</div><div class="small">均等100円購入のみ実装・表示しています（全買い目1点100円）。個別ケリー・1/4ケリー・同時ケリー・仮想資金別シミュレーションは本アプリでは未実装のため表示しません。</div>`;
 }
 
@@ -438,7 +554,9 @@ function viewInfo() {
     オッズ：受領${src.odds?.receipts ?? 0}件・単勝O1 ${src.odds?.o1_records ?? 0}件・最終取得 ${hms(src.odds?.latest_acquired_at_jst)}<br>
     結果(HR)：${src.results?.races_with_hr ?? 0}R　変更情報：取消${src.changes?.scratch ?? 0}・時刻変更${src.changes?.post_time_change ?? 0}・騎手変更${src.changes?.jockey_change ?? 0}</div>
     <div class="section-title">ホーム画面への追加</div><div class="small" style="line-height:1.7">iPhone：Safariで開き 共有 → 「ホーム画面に追加」。Android：Chromeのメニュー → 「アプリをインストール／ホーム画面に追加」。PC：アドレスバーのインストールアイコン。</div>
-    <div class="section-title">安全設計</div><div class="small" style="line-height:1.7">本アプリ（公開）にはデータ・トークンを含みません。データは非公開リポジトリから端末ごとの読み取り専用トークンで取得し、Service Workerはデータをキャッシュしません。地方競馬版とは別のリポジトリ・保存キー・キャッシュ名を使います。実購入・自動投票の機能はありません。</div>`;
+    <div class="section-title">安全設計と既知の制約</div><div class="small" style="line-height:1.7">本アプリ（公開）にはデータ・トークンを含みません。データは非公開リポジトリから端末ごとの読み取り専用トークンで取得し、Service Workerはデータをキャッシュしません。実購入・自動投票の機能はありません。<br>
+    <b>制約：</b>本アプリは地方競馬版などと同じ <code>${esc(location.origin)}</code> 上で動作します。ブラウザの保存領域（localStorage・sessionStorage・キャッシュ）は同一オリジン内で共有されるため、保存キーを分けても<b>完全な分離ではありません</b>。同じオリジンの別アプリのコードからはトークンや前回データを読み取れます。対策として、トークンは「この端末に保存しない」を選べます（タブを閉じると消去）。トークンは中央競馬の非公開リポジトリ1つ・読み取り専用・短い有効期限で発行してください。<br>
+    現在の保存方式：${STORE_MODE === "session" ? "このタブのみ（sessionStorage）" : "この端末（localStorage）"}</div>`;
 }
 
 /* ---------------- events ---------------- */
@@ -455,6 +573,8 @@ function bindView() {
     c.checked ? S.hidden.delete(c.dataset.strat) : S.hidden.add(c.dataset.strat);
     localStorage.setItem(K.hidden, JSON.stringify([...S.hidden]));
   }));
+  v.querySelectorAll("[data-stop]").forEach((x) => (x.onclick = (e) => e.stopPropagation()));
+  const rb = $("reconBox"); if (rb) rb.ontoggle = () => { S.openRecon = rb.open; };
   const q = $("stratQ"); if (q) q.onchange = () => { S.stratQuery = q.value; render(); };
   const all = $("btnShowAll"); if (all) all.onclick = () => { S.hidden.clear(); localStorage.setItem(K.hidden, "[]"); render(); };
 }
@@ -465,10 +585,16 @@ function init() {
   $("btnCloseAuth").onclick = () => $("authPanel").classList.add("hidden");
   $("btnSaveAuth").onclick = () => {
     S.repo = $("inputRepo").value.trim() || DEFAULT_REPO; S.token = $("inputToken").value.trim();
-    localStorage.setItem(K.repo, S.repo); if (S.token) localStorage.setItem(K.token, S.token);
+    const mode = $("inputSessionOnly").checked ? "session" : "local";
+    localStorage.setItem(K.repo, S.repo); localStorage.setItem(K.mode, mode);
+    [localStorage, sessionStorage].forEach((st) => { st.removeItem(K.token); st.removeItem(K.last); });
+    if (S.token) (mode === "session" ? sessionStorage : localStorage).setItem(K.token, S.token);
+    if (mode !== STORE_MODE) { location.reload(); return; }
     $("inputToken").value = ""; $("authPanel").classList.add("hidden"); refresh(true);
   };
-  $("btnClearAuth").onclick = () => { [K.token, K.last].forEach((k) => localStorage.removeItem(k)); S.token = ""; S.data = null; render(); };
+  $("btnClearAuth").onclick = () => { [localStorage, sessionStorage].forEach((st) => [K.token, K.last].forEach((k) => st.removeItem(k))); S.token = ""; S.data = null; render(); };
+  $("inputSessionOnly").checked = STORE_MODE === "session";
+  $("btnDiag").onclick = async () => { $("diagOut").innerHTML = "診断中…"; $("diagOut").innerHTML = (await diagnose()).join("<br>"); };
   $("btnRefresh").onclick = () => { S.countdown = REFRESH_SEC; refresh(true); };
   $("dateSelect").onchange = (e) => { S.date = e.target.value; S.data = null; S.strategiesDate = null; refresh(true); };
   const shift = (k) => { const ds = Array.from(new Set([S.today, ...S.dates])).sort(); const i = ds.indexOf(S.date); const j = i + k; if (j >= 0 && j < ds.length) { S.date = ds[j]; S.data = null; S.strategiesDate = null; refresh(true); } };

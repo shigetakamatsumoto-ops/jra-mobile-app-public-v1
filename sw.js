@@ -1,7 +1,7 @@
 /* JRA app Service Worker: independent cache name prefix; NEVER caches private data or the GitHub API. */
 const PREFIX = "jra-mobile-shell-";
-const SHELL_CACHE = PREFIX + "v1.1.0";
-const SHELL_ASSETS = ["./", "./index.html", "./styles.css?v=1.1.0", "./app.js?v=1.1.0", "./manifest.webmanifest", "./icons/icon-192.png", "./icons/icon-512.png"];
+const SHELL_CACHE = PREFIX + "v1.2.0";
+const SHELL_ASSETS = ["./", "./index.html", "./styles.css?v=1.2.0", "./app.js?v=1.2.0", "./manifest.webmanifest", "./icons/icon-192.png", "./icons/icon-512.png"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(SHELL_CACHE).then((c) => c.addAll(SHELL_ASSETS)).then(() => self.skipWaiting()));
