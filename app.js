@@ -1,7 +1,7 @@
 /* 競馬予想365｜中央競馬 (JRA) — public PWA shell. Contains NO race data, NO credentials.
    Data is read at runtime from the PRIVATE repo jra-daily-private-feed with a per-device read-only token. */
 "use strict";
-const APP_VERSION = "1.2.2";
+const APP_VERSION = "1.2.3";
 const P = "jra365_";                      // storage prefix: independent from the NAR app (nar_mobile_*)
 const K = { repo: P + "repo", token: P + "token", last: P + "last_valid", hidden: P + "hidden_strategies", prefs: P + "prefs", mode: P + "store_mode" };
 // J06: secrets/data can be kept only for this tab (sessionStorage) instead of the device (localStorage).
@@ -190,21 +190,34 @@ function renderDateSelect() {
   sel.innerHTML = ds.map((d) => `<option value="${d}" ${d === S.date ? "selected" : ""}>${dLabel(d)}${d === S.today ? "（本日）" : ""}</option>`).join("");
 }
 
+// The feed is "stopped" when a race day is not finished upstream and nothing has been published for STALE_PUBLISH_MIN.
+// Then every live status in the file (総合・上流) is only the state at the last publish and must not be shown as current.
+function feedAgeMin(d) { return d && d.published_at_jst ? (Date.now() - new Date(d.published_at_jst).getTime()) / 60000 : null; }
+function feedStale(d) {
+  if (!d || d.status !== "ACTIVE_RACE_DAY") return false;
+  const st = d.ops?.upstream?.state;
+  if (st === "FINISHED" || st === "FINISHED_WITH_GAPS") return false;
+  const age = feedAgeMin(d);
+  return age != null && age > STALE_PUBLISH_MIN;
+}
+const STALE_LABEL = ["不明（配信停止）", "r"];
 function renderBanner() {
   const b = $("staleBanner"); const d = S.data; let msg = "", cls = "";
   if (S.fetchError && S.fromCache) { msg = `⚠ 通信障害：${esc(S.fetchError)}。表示は前回取得分（配信 ${hms(d && d.published_at_jst)}）で、最新ではありません。`; }
   else if (S.fetchError && !d) { msg = esc(S.fetchError); cls = "warn"; }
+  else if (d && feedStale(d) && d.date !== S.today) {
+    msg = `🔴 この開催日の配信は未完了のまま停止しています（最終配信 ${hms(d.published_at_jst)}）。状態は最終配信時点のものです。`;
+  }
   else if (d && d.date === S.today) {
-    const age = (Date.now() - new Date(d.published_at_jst).getTime()) / 60000;
-    const remainRaces = (d.races || []).some((r) => !r.started);
-    if (age > STALE_PUBLISH_MIN && remainRaces) msg = `⚠ 配信が${Math.floor(age)}分更新されていません（最終配信 ${hms(d.published_at_jst)}）。古い情報の可能性があります。`;
+    const age = feedAgeMin(d);
+    if (feedStale(d)) msg = `🔴 配信停止：${Math.floor(age)}分更新がありません（最終配信 ${hms(d.published_at_jst)}）。運用状態は不明です。表示中の状態・予想・結果は最終配信時点のもので、現在の状況ではありません。`;
     else if (d.ops && d.ops.health === "ERROR") msg = "🔴 データ異常：" + esc((d.ops.issues || []).map((i) => i.text).join(" / "));
   }
   b.className = "banner" + (cls ? " " + cls : "") + (msg ? "" : " hidden");
   b.innerHTML = msg;
 }
 
-const UP_STATE = { PREPARING: ["朝処理中", "b"], RUNNING: ["稼働中", "g"], DELAYED: ["更新遅延", "y"], STOPPED: ["停止の疑い", "r"], RESULTS_DELAYED: ["結果取得遅延", "r"],
+const UP_STATE = { NO_RACE_DAY: ["非開催日", "g"], PREPARING: ["朝処理中", "b"], RUNNING: ["稼働中", "g"], DELAYED: ["更新遅延", "y"], STOPPED: ["停止の疑い", "r"], RESULTS_DELAYED: ["結果取得遅延", "r"],
   FINISHED: ["本日完了", "g"], FINISHED_WITH_GAPS: ["完了（欠損あり）", "y"], WAITING_RESULTS: ["結果待ち", "b"] };
 const KIND_JA = { PRELIMINARY: "速報", PARTIAL_CONFIRMED: "一部確報（確報と速報が混在）", CONFIRMED: "確報", CORRECTION: "訂正", OWN_HR_CHECK: "自前照合（上流精算前）" };
 function okMark(v) { return v === true ? '<span class="badge g">一致</span>' : v === false ? '<span class="badge r">不一致</span>' : '<span class="badge w">照合不可</span>'; }
@@ -229,10 +242,12 @@ function flagBadges(f) {
 }
 function upstreamPanel(d) {
   const u = d.ops?.upstream; if (!u) return "";
-  const [lb, c] = UP_STATE[u.state] || [u.state, "w"];
+  const stale = feedStale(d);
+  const [lb, c] = stale ? STALE_LABEL : (UP_STATE[u.state] || [u.state, "w"]);
   const nx = u.next_acquisition ? `${hm(u.next_acquisition.planned_at_jst)}（${esc(u.next_acquisition.slot)}）` : "予定なし";
   return `<div class="section-title">上流（Antigravity）自動運用の状態</div>
-  <div class="small">上流：<span class="badge ${c}">${lb}</span>${u.silent_min != null ? ` 日中取得の最終記録 ${hms(u.intraday_ledger_last_jst)}（${u.silent_min}分前）` : ""}${(u.incident_reports || []).length ? ' <span class="badge r">障害記録あり</span>' : ""}</div>
+  ${stale ? `<div class="small">配信が停止しているため上流の現在の状態は確認できません。以下は最終配信（${hms(d.published_at_jst)}）時点の値で、そのとき「${esc((UP_STATE[u.state] || [u.state])[0])}」でした。</div>` : ""}
+  <div class="small">上流：<span class="badge ${c}">${lb}</span>${u.silent_min != null ? ` 上流の最終稼働記録 ${hms([u.intraday_ledger_last_jst, u.heartbeat_jst].filter(Boolean).sort().pop())}（最終配信時点で${u.silent_min}分前）` : ""}${(u.incident_reports || []).length ? ' <span class="badge r">障害記録あり</span>' : ""}</div>
   <div class="cards">
     ${card("最終オッズ取得", hms(u.last_odds_acquired_at_jst))}${card("最終予想更新", hms(u.last_prediction_update_jst))}${card("最終配信", hms(d.published_at_jst))}
     ${card("次回取得予定", nx)}${card("取得枠（T60〜T5・確定）", `${u.captured_slots}/${u.due_slots}<div class="small">予定${u.planned_slots}枠中・期限到来${u.due_slots}</div>`)}
@@ -255,13 +270,15 @@ function pnlCards(s) {
 
 function viewToday() {
   const d = S.data, s = d.summary || {}, src = d.sources || {}, ops = d.ops || {};
-  const health = { OK: ["正常", "g"], WARN: ["注意", "y"], ERROR: ["異常", "r"], WAITING: ["待機", "b"] }[ops.health] || [ops.health, "w"];
+  const stale = feedStale(d);
+  const health = stale ? STALE_LABEL : ({ OK: ["正常", "g"], WARN: ["注意", "y"], ERROR: ["異常", "r"], WAITING: ["待機", "b"] }[ops.health] || [ops.health, "w"]);
+  const upB = stale ? STALE_LABEL : (UP_STATE[ops.upstream?.state] || [ops.upstream?.state || "—", "w"]);
   const next = ops.next_update_jst ? hm(ops.next_update_jst) : "—";
   const odNext = src.odds_next_planned ? `${hm(src.odds_next_planned.planned_at_jst)}（${src.odds_next_planned.slot}）` : "—";
   const pnl = s[S.pnlMode === "dedup" ? "virtual_dedup" : "virtual_by_strategy_raw"];
   return `
   <div class="section-title">本日の運用状況　${dLabel(d.date)}</div>
-  <div class="small">開催：${(d.venues || []).map(esc).join("・") || "—"}　総合：<span class="badge ${health[1]}">${health[0]}</span> 上流：<span class="badge ${(UP_STATE[ops.upstream?.state] || ["", "w"])[1]}">${esc((UP_STATE[ops.upstream?.state] || [ops.upstream?.state || "—"])[0])}</span> 配信：<span class="badge ${d.date === S.today && (Date.now() - new Date(d.published_at_jst).getTime()) / 60000 > STALE_PUBLISH_MIN && (d.races || []).some((r) => !r.started) ? "y" : "g"}">${hms(d.published_at_jst)}</span> ${flagBadges(d.day_flags)} ${(ops.issues || []).map((i) => `<span class="badge ${i.level === "error" ? "r" : i.level === "warn" ? "y" : "b"}">${esc(i.text)}</span>`).join("")}</div>
+  <div class="small">開催：${(d.venues || []).map(esc).join("・") || "—"}　総合：<span class="badge ${health[1]}">${health[0]}</span> 上流：<span class="badge ${upB[1]}">${esc(upB[0])}</span> 配信：<span class="badge ${stale ? "r" : "g"}">${hms(d.published_at_jst)}${stale ? `（${Math.floor(feedAgeMin(d))}分前で停止）` : ""}</span> ${flagBadges(d.day_flags)} ${(ops.issues || []).map((i) => `<span class="badge ${i.level === "error" ? "r" : i.level === "warn" ? "y" : "b"}">${esc(i.text)}</span>`).join("")}</div>
   <div class="cards">
     ${card("全レース数", s.total_races ?? "—")}${card("予想生成済み", s.predicted_races ?? "—")}
     ${card("買い目あり", `${s.buy_races ?? "—"}<div class="small">🟢確定${s.final_buy_races ?? 0}／🟡暫定${s.provisional_buy_races ?? 0}</div>`)}${card("見送り", s.skip_races ?? "—")}
