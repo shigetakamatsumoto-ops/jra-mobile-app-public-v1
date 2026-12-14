@@ -1,7 +1,7 @@
 /* 競馬予想365｜中央競馬 (JRA) — public PWA shell. Contains NO race data, NO credentials.
    Data is read at runtime from the PRIVATE repo jra-daily-private-feed with a per-device read-only token. */
 "use strict";
-const APP_VERSION = "1.2.4";
+const APP_VERSION = "1.2.5";
 const P = "jra365_";                      // storage prefix: independent from the NAR app (nar_mobile_*)
 const K = { repo: P + "repo", token: P + "token", last: P + "last_valid", hidden: P + "hidden_strategies", prefs: P + "prefs", mode: P + "store_mode" };
 // J06: secrets/data can be kept only for this tab (sessionStorage) instead of the device (localStorage).
@@ -39,6 +39,8 @@ function dLabel(c) {
 }
 function hm(iso) { if (!iso) return "—"; const d = new Date(iso); return new Date(d.getTime() + 9*3600e3).toISOString().slice(11, 16); }
 function hms(iso) { if (!iso) return "—"; const d = new Date(iso); return new Date(d.getTime() + 9*3600e3).toISOString().slice(11, 19); }
+function sgn(v) { return v == null ? "—" : (v > 0 ? "+" : "") + yen(v); }
+function dt(iso) { if (!iso) return "—"; const d = new Date(new Date(iso).getTime() + 9*3600e3).toISOString(); return `${+d.slice(5, 7)}/${+d.slice(8, 10)} ${d.slice(11, 16)}`; }
 function pct(v, dg = 1) { return v == null ? NA : `${(v * 100).toFixed(dg)}%`; }
 function yen(v) { return v == null ? "—" : `${Math.round(v).toLocaleString()}円`; }
 function num(v, dg = 1) { return v == null ? NA : Number(v).toFixed(dg); }
@@ -219,6 +221,8 @@ function renderBanner() {
 
 const UP_STATE = { NO_RACE_DAY: ["非開催日", "g"], PREPARING: ["朝処理中", "b"], RUNNING: ["稼働中", "g"], DELAYED: ["更新遅延", "y"], STOPPED: ["停止の疑い", "r"], RESULTS_DELAYED: ["結果取得遅延", "r"],
   FINISHED: ["本日完了", "g"], FINISHED_WITH_GAPS: ["完了（欠損あり）", "y"], WAITING_RESULTS: ["結果待ち", "b"] };
+const CORR_MON = { MONITORING: ["訂正監視中", "g"], CLOSED: ["訂正監視終了", "w"], FETCH_ERROR: ["訂正監視：取得障害", "r"], OVERDUE: ["訂正監視：確認遅延", "y"] };
+const HIST_JA = { PRELIMINARY_TO_CONFIRMED: "速報→確報", CORRECTION: "確報訂正" };
 const KIND_JA = { PRELIMINARY: "速報", PARTIAL_CONFIRMED: "一部確報（確報と速報が混在）", CONFIRMED: "確報", CORRECTION: "訂正", OWN_HR_CHECK: "自前照合（上流精算前）" };
 function okMark(v) { return v === true ? '<span class="badge g">一致</span>' : v === false ? '<span class="badge r">不一致</span>' : '<span class="badge w">照合不可</span>'; }
 function rateRow(name, a, extra = "") {
@@ -237,7 +241,8 @@ const RATE_HEAD = (first, extra = "") => `<thead><tr><th class="l">${first}</th>
 function flagBadges(f) {
   if (!f) return "";
   return [f.settlement_kind ? `<span class="badge ${f.settlement_kind === "CONFIRMED" ? "g" : "y"}">${KIND_JA[f.settlement_kind] || esc(f.settlement_kind)}</span>` : '<span class="badge w">未精算</span>',
-    f.corrections ? `<span class="badge y">訂正${f.corrections}</span>` : "", f.incident_day ? `<span class="badge r" title="${esc(f.incident_reason || "")}">障害日${f.incident_reason ? `（${esc(f.incident_reason)}）` : ""}</span>` : "",
+    f.correction_count ? `<span class="badge y">確報訂正あり（Rev.${f.revision_no ?? "?"}）</span>` : (f.corrections ? `<span class="badge y">訂正${f.corrections}</span>` : ""),
+    f.correction_monitor && f.correction_monitor !== "MONITORING" ? `<span class="badge ${CORR_MON[f.correction_monitor]?.[1] || "w"}">${esc(CORR_MON[f.correction_monitor]?.[0] || f.correction_monitor)}</span>` : "", f.incident_day ? `<span class="badge r" title="${esc(f.incident_reason || "")}">障害日${f.incident_reason ? `（${esc(f.incident_reason)}）` : ""}</span>` : "",
     f.t5_missed_races ? `<span class="badge r">T-5未封印${f.t5_missed_races}R</span>` : "", f.t5_sealed_races ? `<span class="badge g">T-5確定${f.t5_sealed_races}R</span>` : ""].join("");
 }
 const MON_LEVEL = { OK: ["正常", "g"], WARN: ["警告", "y"], CRITICAL: ["重大", "r"] };
@@ -260,7 +265,8 @@ function monitorPanel(d) {
   <div class="small">監視：<span class="badge ${m.lb[1]}">${esc(m.lb[0])}</span>　最終監視 ${hms(r.monitor_updated_at_jst)}${m.age != null ? `（${Math.floor(m.age)}分前）` : ""}　JV-Link ${esc(r.jvlink_service || "—")}　中央の状態 ${esc(r.jra_state || "—")}</div>
   ${al ? `<div class="small">異常内容：<ul>${al}</ul></div>` : '<div class="small">異常内容：なし</div>'}
   ${r.note ? `<div class="small">${esc(r.note)}</div>` : ""}
-  <div class="small">PCの電源断・休止中は監視も配信も止まります。その場合は配信停止（6分）の警告で知らせます。</div>`;
+  ${(r.confirmed_corrections || []).length ? `<div class="small">直近の確報訂正：${r.confirmed_corrections.map((c) => `${esc(c.race_date)} Rev.${c.latest_revision_no}（${c.correction_count}回）`).join("、")}</div>` : ""}
+  <div class="small">「監視停止の疑い」＝上流の監視基盤の記録が途絶（配信は継続中）。「不明（配信停止）」＝このアプリへの配信そのものが途絶。PCの電源断・休止中は両方止まり、配信停止（6分）の警告で知らせます。</div>`;
 }
 function upstreamPanel(d) {
   const u = d.ops?.upstream; if (!u) return "";
@@ -293,7 +299,13 @@ function pnlCards(s) {
 function viewToday() {
   const d = S.data, s = d.summary || {}, src = d.sources || {}, ops = d.ops || {};
   const stale = feedStale(d);
-  const health = stale ? STALE_LABEL : ({ OK: ["正常", "g"], WARN: ["注意", "y"], ERROR: ["異常", "r"], WAITING: ["待機", "b"] }[ops.health] || [ops.health, "w"]);
+  // 配信停止（このアプリの配信PC側）と監視停止（Antigravityの監視基盤）は別表示。どちらかが止まっていれば総合を「正常」にしない
+  const ms0 = monState(d);
+  let health = stale ? STALE_LABEL : ({ OK: ["正常", "g"], WARN: ["注意", "y"], ERROR: ["異常", "r"], WAITING: ["待機", "b"] }[ops.health] || [ops.health, "w"]);
+  if (!stale && ms0 && health[1] !== "r") {
+    if (ms0.lb[1] === "r") health = ["異常（監視）", "r"];
+    else if (ms0.lb[1] === "y" && health[1] === "g") health = ["注意（監視）", "y"];
+  }
   const upB = stale ? STALE_LABEL : (UP_STATE[ops.upstream?.state] || [ops.upstream?.state || "—", "w"]);
   const next = ops.next_update_jst ? hm(ops.next_update_jst) : "—";
   const odNext = src.odds_next_planned ? `${hm(src.odds_next_planned.planned_at_jst)}（${src.odds_next_planned.slot}）` : "—";
@@ -459,6 +471,34 @@ function viewTickets() {
   return `${filterBar()}${hiddenN ? `<div class="banner warn">${hiddenN}戦略を非表示中（表示設定のみ。研究記録・集計からは除外されません）</div>` : ""}${body || '<div class="empty">買い目のあるレースはありません</div>'}`;
 }
 
+// 確報・訂正（Antigravity 確報訂正監視 127fc57 の最新マニフェスト）: revision, correction time, before/after, monitor state
+function revisionPanel(d) {
+  const c = d.settlement_revisions, f = d.day_flags || {}, h = d.settlement_history || [];
+  let out = "";
+  if (c && c.available) {
+    const m = c.monitor || {}, mb = CORR_MON[m.state] || [m.state || "—", "w"];
+    const last = (c.revisions || []).slice(-1)[0] || {};
+    const n = (x) => (x == null ? "—" : yen(x));
+    const row = (r) => { const t = r.totals || {}; const rw = t.raw || {}, dd = t.dedup || {};
+      return `<tr><td class="l">Rev.${r.revision_no}${r.superseded_by_revision ? `<div class="small">→Rev.${r.superseded_by_revision}で置換</div>` : '<div class="small">有効</div>'}</td><td>${esc(r.kind === "INITIAL_CONFIRMED" ? "初回確報" : r.kind === "CORRECTION" ? "訂正確報" : r.kind || "—")}</td><td>${dt(r.recorded_at_jst)}</td><td>${n(rw.payout_yen)}<div class="small">収支${n(rw.net_yen)}・${pct(rw.roi, 2)}</div></td><td>${n(dd.payout_yen)}<div class="small">収支${n(dd.net_yen)}・${pct(dd.roi, 2)}</div></td><td>${r.changed_races_count ?? 0}R</td></tr>`; };
+    const prev = (c.revisions || []).find((r) => r.superseded_by_revision === last.revision_no);
+    const diff = (k) => { const a = prev?.totals?.[k], b = last?.totals?.[k]; if (!a || !b) return "—"; const dp = (b.payout_yen || 0) - (a.payout_yen || 0), dn = (b.net_yen || 0) - (a.net_yen || 0); return `払戻${dp >= 0 ? "+" : ""}${yen(dp)}・収支${dn >= 0 ? "+" : ""}${yen(dn)}`; };
+    const ld = d.correction_ledger_delta;
+    out += `<div class="section-title">確報・訂正（上流マニフェスト）</div>
+    <div class="small">区分：<span class="badge ${c.has_correction ? "y" : "g"}">${c.has_correction ? `訂正確報 Rev.${c.latest_revision_no}（訂正${c.correction_count}回）` : `確報 Rev.${c.latest_revision_no}（訂正なし）`}</span>　${c.has_correction ? `最終訂正 ${dt(last.recorded_at_jst)}　` : ""}監視：<span class="badge ${mb[1]}">${esc(mb[0])}</span></div>
+    <div class="small">${m.state === "CLOSED" ? `監視終了 ${dt(m.closed_at_jst || m.monitor_until_jst)}（以後の訂正は自動反映しません）` : `監視期限 ${dt(m.monitor_until_jst)}・最終確認 ${dt(m.last_checked_at_jst)}・次回予定 ${dt(m.next_check_due_jst)}`}${m.last_fetch_error_at_jst ? `・最終取得障害 ${dt(m.last_fetch_error_at_jst)}` : ""}</div>
+    <div class="tablewrap"><table><thead><tr><th class="l">版</th><th>種別</th><th>記録</th><th>戦略別原本 払戻</th><th>重複排除後 払戻</th><th>変更R</th></tr></thead><tbody>${(c.revisions || []).map(row).join("")}</tbody></table></div>
+    ${prev ? `<div class="small">訂正前（Rev.${prev.revision_no}）→訂正後（Rev.${last.revision_no}）：戦略別原本 ${diff("raw")}／重複排除後 ${diff("dedup")}（上流算出値）。${ld ? `アプリ台帳の再計算：原本 払戻${sgn(ld.raw.payout_diff_yen)}・返還${sgn(ld.raw.refund_diff_yen)}（${ld.raw.tickets_changed}点）／重複排除後 払戻${sgn(ld.dedup.payout_diff_yen)}（${ld.dedup.tickets_changed}点）` : ""}</div>
+      ${(last.changed_races || []).length ? `<div class="small">変更レース：${last.changed_races.map((x) => `${esc(x.race_id)}（${esc((x.change_types || []).join("・"))}）`).join("、")}</div>` : ""}` : ""}
+    <div class="small">集計は常に有効な最新版だけを使い、旧版と合算しません（日次・月次・累積・方式別・モデル別・戦略別とも）。予想・速報・初回確報の原本は変更されません。</div>`;
+  }
+  if (h.length) {
+    const cnt = {}; h.forEach((x) => { cnt[x.kind] = (cnt[x.kind] || 0) + 1; });
+    const ch = h.filter((x) => x.previous && x.corrected_to && (x.previous.payout !== x.corrected_to.payout || x.previous.refund !== x.corrected_to.refund || x.previous.result !== x.corrected_to.result));
+    out += `<details><summary>券ごとの変更履歴（直近${h.length}件：${Object.entries(cnt).map(([k, v]) => `${esc(HIST_JA[k] || k)} ${v}件`).join("・")}・金額変更 ${ch.length}件）</summary><div class="small">${(ch.length ? ch : h.slice(-10)).map((x) => `${esc(HIST_JA[x.kind] || x.kind)}${x.revision_no ? `（Rev.${x.revision_no}）` : ""}：${esc(x.ticket_id)} ${esc(x.previous?.result || "")} ${yen(x.previous?.payout)}→${esc(x.corrected_to?.result || "")} ${yen(x.corrected_to?.payout)}`).join("<br>")}</div></details>`;
+  }
+  return out;
+}
 function viewResults() {
   const d = S.data, src = d.sources || {}, se = src.settlement || {}, us = se.summary || {};
   const rs = (d.races || []).filter((r) => r.started || r.result);
@@ -469,7 +509,7 @@ function viewResults() {
     return `<tr data-race="${r.race_id}"><td class="l">${hm(r.post_time_jst)} ${esc(r.venue)}${r.race_no}R</td><td>${win ? `${esc(win.combination)}<div class="small">${yen(win.payout_yen_100)}</div>` : "—"}</td><td>${r.result ? (KIND_JA[r.result.report_type] || esc(r.result.report_type)) : "結果待ち"}</td><td>${stg}</td><td>${t.length || "見送り"}</td><td>${t.length ? yen(st) : "—"}</td><td>${r.result && t.length ? yen(pay) : "—"}</td><td>${r.result && t.length ? yen(rf) : "—"}</td></tr>`;
   }).join("");
   const f = d.day_flags || {};
-  const legit = se.available ? `<div class="small">精算原本：${esc(se.dir || "")}（${esc(se.report_type_raw || se.report_type || "")}・${hms(se.settled_at_jst)}）<br>検証：${Object.entries(se.checks || {}).map(([k, v]) => `${esc({ payout_source_sha256_ok: "払戻原本SHA", same_prediction_bundle: "同一予想封印", race_date_ok: "開催日", real_betting_false: "実購入なし" }[k] || k)}${v === true ? "✔" : v === false ? "✖" : "—"}`).join("・")}　取り込み：${se.legit ? "採用" : "保留"}</div>` :
+  const legit = se.available ? `<div class="small">精算原本：${esc(se.dir || "")}（${esc(se.report_type_raw || se.report_type || "")}・${hms(se.settled_at_jst)}）<br>検証：${Object.entries(se.checks || {}).map(([k, v]) => `${esc({ payout_source_sha256_ok: "払戻原本SHA", same_prediction_bundle: "同一予想封印", race_date_ok: "開催日", real_betting_false: "実購入なし", manifest_revision_ok: "確報マニフェスト版一致" }[k] || k)}${v === true ? "✔" : v === false ? "✖" : "—"}`).join("・")}　取り込み：${se.legit ? "採用" : "保留"}</div>` :
     `<div class="small">上流の精算原本はまだありません${f.settlement_source === "OWN_HR_CHECK" ? "（公式払戻HRによる自前照合のみ表示）" : ""}。</div>`;
   const recon = (d.reconcile || []).length ? `<details ${S.openRecon ? "open" : ""} id="reconBox"><summary>エンジン（上流精算）とアプリの一致検証 ${(d.reconcile || []).every((x) => x.ok !== false) ? '<span class="badge g">不一致なし</span>' : '<span class="badge r">不一致あり</span>'}</summary>
     <div class="tablewrap"><table><thead><tr><th class="l">項目</th><th>アプリ</th><th>上流原本</th><th>判定</th></tr></thead><tbody>
@@ -484,7 +524,7 @@ function viewResults() {
     ${ref ? `<div class="small">参考（別系統・上記に含めない）：朝AI単独判定(08:20) ${ref.tickets}点・投資${yen(ref.stake_yen)}・払戻${yen(ref.payout_yen)}・回収率${pct(ref.roi, 2)}（上流算出値）</div>` : ""}
     <div class="section-title">レース別</div>
     <div class="tablewrap"><table><thead><tr><th class="l">レース</th><th>1着/単勝</th><th>区分</th><th>予想</th><th>点数</th><th>購入</th><th>払戻</th><th>返還</th></tr></thead><tbody>${rows || '<tr><td class="l" colspan="8">発走済みレースはまだありません</td></tr>'}</tbody></table></div>
-    ${(d.settlement_history || []).length ? `<div class="section-title">速報→確報・訂正履歴</div><div class="small">${d.settlement_history.map((h) => `${esc(h.kind)}：${esc(h.ticket_id)} ${yen(h.previous?.payout)}→${yen(h.corrected_to?.payout)}`).join("<br>")}</div>` : ""}
+    ${revisionPanel(d)}
     ${renderCumulative()}`;
 }
 
