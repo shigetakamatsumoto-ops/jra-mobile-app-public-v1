@@ -1,7 +1,7 @@
 /* 競馬予想365｜中央競馬 (JRA) — public PWA shell. Contains NO race data, NO credentials.
    Data is read at runtime from the PRIVATE repo jra-daily-private-feed with a per-device read-only token. */
 "use strict";
-const APP_VERSION = "1.2.5";
+const APP_VERSION = "1.2.6";
 const P = "jra365_";                      // storage prefix: independent from the NAR app (nar_mobile_*)
 const K = { repo: P + "repo", token: P + "token", last: P + "last_valid", hidden: P + "hidden_strategies", prefs: P + "prefs", mode: P + "store_mode" };
 // J06: secrets/data can be kept only for this tab (sessionStorage) instead of the device (localStorage).
@@ -163,7 +163,8 @@ function raceState(r) {
 function ticketState(t, r) {
   if (t.result === "HIT") return ["🏆", "的中", "g"];
   if (t.result === "MISS") return ["❌", "不的中", "w"];
-  if (t.result === "REFUND") return ["↩", "返還", "y"];
+  if (t.result === "REFUND") return ["↩", t.refund_reason === "RACE_CANCELLED_KUBUN_9" ? "返還（レース中止）" : "返還", "y"];
+  if (t.pending_reason) return ["⏸", t.pending_reason.startsWith("RECORD_DELETED") ? "保留（払戻レコード削除・不的中にしない）" : "保留（未定義のデータ区分）", "y"];
   if (t.scratched) return ["↩", "取消馬を含む（返還予定）", "y"];
   if (r.started) return ["🟣", r.forecast_stage === "T5_FINAL" ? "発走済み（T-5確定）・結果待ち" : "発走済み（暫定のまま）・結果待ち", "p"];
   if (r.forecast_stage === "T5_FINAL") return ["🟢", "T-5最終確定・仮想購入", "g"];
@@ -222,7 +223,8 @@ function renderBanner() {
 const UP_STATE = { NO_RACE_DAY: ["非開催日", "g"], PREPARING: ["朝処理中", "b"], RUNNING: ["稼働中", "g"], DELAYED: ["更新遅延", "y"], STOPPED: ["停止の疑い", "r"], RESULTS_DELAYED: ["結果取得遅延", "r"],
   FINISHED: ["本日完了", "g"], FINISHED_WITH_GAPS: ["完了（欠損あり）", "y"], WAITING_RESULTS: ["結果待ち", "b"] };
 const CORR_MON = { MONITORING: ["訂正監視中", "g"], CLOSED: ["訂正監視終了", "w"], FETCH_ERROR: ["訂正監視：取得障害", "r"], OVERDUE: ["訂正監視：確認遅延", "y"] };
-const HIST_JA = { PRELIMINARY_TO_CONFIRMED: "速報→確報", CORRECTION: "確報訂正" };
+const HIST_JA = { PRELIMINARY_TO_CONFIRMED: "速報→確報", CORRECTION: "確報訂正", DELETED_PENDING: "払戻削除→保留", PENDING_RESOLVED: "保留→精算" };
+const REV_JA = { INITIAL_CONFIRMED: "初回確報", CORRECTION: "訂正確報", RECORRECTION: "再訂正（以前の版と同額へ）", MANUAL_LATE_CORRECTION: "監視期間後の手動訂正", MANUAL_LATE_RECORRECTION: "監視期間後の手動再訂正" };
 const KIND_JA = { PRELIMINARY: "速報", PARTIAL_CONFIRMED: "一部確報（確報と速報が混在）", CONFIRMED: "確報", CORRECTION: "訂正", OWN_HR_CHECK: "自前照合（上流精算前）" };
 function okMark(v) { return v === true ? '<span class="badge g">一致</span>' : v === false ? '<span class="badge r">不一致</span>' : '<span class="badge w">照合不可</span>'; }
 function rateRow(name, a, extra = "") {
@@ -480,7 +482,7 @@ function revisionPanel(d) {
     const last = (c.revisions || []).slice(-1)[0] || {};
     const n = (x) => (x == null ? "—" : yen(x));
     const row = (r) => { const t = r.totals || {}; const rw = t.raw || {}, dd = t.dedup || {};
-      return `<tr><td class="l">Rev.${r.revision_no}${r.superseded_by_revision ? `<div class="small">→Rev.${r.superseded_by_revision}で置換</div>` : '<div class="small">有効</div>'}</td><td>${esc(r.kind === "INITIAL_CONFIRMED" ? "初回確報" : r.kind === "CORRECTION" ? "訂正確報" : r.kind || "—")}</td><td>${dt(r.recorded_at_jst)}</td><td>${n(rw.payout_yen)}<div class="small">収支${n(rw.net_yen)}・${pct(rw.roi, 2)}</div></td><td>${n(dd.payout_yen)}<div class="small">収支${n(dd.net_yen)}・${pct(dd.roi, 2)}</div></td><td>${r.changed_races_count ?? 0}R</td></tr>`; };
+      return `<tr><td class="l">Rev.${r.revision_no}${r.superseded_by_revision ? `<div class="small">→Rev.${r.superseded_by_revision}で置換</div>` : '<div class="small">有効</div>'}</td><td>${esc(REV_JA[r.kind] || r.kind || "—")}${r.matched_prior_revision ? `<div class="small">Rev.${r.matched_prior_revision}と同額</div>` : ""}</td><td>${dt(r.recorded_at_jst)}</td><td>${n(rw.payout_yen)}<div class="small">収支${n(rw.net_yen)}・${pct(rw.roi, 2)}</div></td><td>${n(dd.payout_yen)}<div class="small">収支${n(dd.net_yen)}・${pct(dd.roi, 2)}</div></td><td>${r.changed_races_count ?? 0}R</td></tr>`; };
     const prev = (c.revisions || []).find((r) => r.superseded_by_revision === last.revision_no);
     const diff = (k) => { const a = prev?.totals?.[k], b = last?.totals?.[k]; if (!a || !b) return "—"; const dp = (b.payout_yen || 0) - (a.payout_yen || 0), dn = (b.net_yen || 0) - (a.net_yen || 0); return `払戻${dp >= 0 ? "+" : ""}${yen(dp)}・収支${dn >= 0 ? "+" : ""}${yen(dn)}`; };
     const ld = d.correction_ledger_delta;
